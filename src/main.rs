@@ -37,14 +37,14 @@ fn main() -> eframe::Result<()> {
 struct Worker {
     display: Display,
     excluded: Vec<(u16, u16)>,
-    _stop: mpsc::Sender<()>,
+    control: mpsc::Sender<Option<Display>>,
     status: Arc<Mutex<String>>,
     resolution: Arc<Mutex<Option<(u32, u32)>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 impl Worker {
     fn start(display: Display, test: bool, excluded: Vec<(u16, u16)>) -> Self {
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<Option<Display>>();
         let resolution = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(
             if display.enabled {
@@ -77,7 +77,7 @@ impl Worker {
             display,
             excluded,
             resolution,
-            _stop: tx,
+            control: tx,
             status,
             handle,
         }
@@ -88,7 +88,7 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self._stop.send(());
+        let _ = self.control.send(None);
         drop(self.handle.take());
     }
 }
@@ -115,7 +115,7 @@ struct App {
     sender: mpsc::Sender<PathBuf>,
     results: mpsc::Receiver<(PathBuf, anyhow::Result<image::DynamicImage>)>,
     #[cfg(windows)]
-    tray: Option<tray_icon::TrayIcon>,
+    tray: Option<shell::Tray>,
     first: bool,
 }
 fn texture(c: &Context, img: &image::DynamicImage) -> TextureHandle {
@@ -177,7 +177,7 @@ fn toggle(ui: &mut Ui, on: &mut bool) {
         Color32::WHITE,
     );
 }
-fn show_img(ui: &mut Ui, t: Option<&TextureHandle>, size: Vec2, mode: &Fit) -> Response {
+fn show_img(ui: &mut Ui, t: Option<&TextureHandle>, size: Vec2, mode: &Fit, scale: u8) -> Response {
     let (r, res) = ui.allocate_exact_size(size, Sense::click());
     ui.painter().rect_filled(r, 7., Color32::from_gray(18));
     if let Some(t) = t {
@@ -199,6 +199,10 @@ fn show_img(ui: &mut Ui, t: Option<&TextureHandle>, size: Vec2, mode: &Fit) -> R
             }
             _ => {}
         }
+        dest = Rect::from_center_size(
+            dest.center(),
+            dest.size() * (scale.clamp(25, 100) as f32 / 100.),
+        );
         eg::Image::new(t).uv(uv).corner_radius(7).paint_at(ui, dest);
     } else {
         ui.painter().text(
@@ -221,7 +225,7 @@ impl App {
         let mut msg = String::new();
         let cfg: Settings = fs::read(&path)
             .ok()
-            .and_then(|v| serde_json::from_slice::<Settings>(&v).ok())
+            .and_then(|v| Settings::load(&v).ok())
             .filter(|s| {
                 s.panels.len() >= 2
                     && s.panels
@@ -278,11 +282,20 @@ impl App {
             .filter_map(|d| d.profile.pid.map(|id| (d.profile.vid, id)))
             .collect();
         for d in &self.cfg.panels {
-            if let Some(i) = old.iter().position(|w| {
-                w.display == *d && (d.profile.pid.is_some() || w.excluded == excluded)
-            }) {
-                self.workers.push(old.swap_remove(i));
-            } else {
+            let existing = old.iter().position(|w| {
+                w.display.profile == d.profile
+                    && w.display.enabled == d.enabled
+                    && (d.profile.pid.is_some() || w.excluded == excluded)
+            });
+            if let Some(i) = existing {
+                let mut worker = old.swap_remove(i);
+                if worker.display == *d || worker.control.send(Some(d.clone())).is_ok() {
+                    worker.display = d.clone();
+                    self.workers.push(worker);
+                    continue;
+                }
+            }
+            {
                 if let Some(i) = old.iter().position(|w| {
                     w.display.profile.vid == d.profile.vid && w.display.profile.pid == d.profile.pid
                 }) {
@@ -418,7 +431,8 @@ impl App {
                                 vec2(w, size.y.max(128.)),
                                 Layout::centered_and_justified(Direction::LeftToRight),
                                 |ui| {
-                                    pick = show_img(ui, t.as_ref(), size, &d.fit).clicked();
+                                    pick =
+                                        show_img(ui, t.as_ref(), size, &d.fit, d.scale).clicked();
                                 },
                             );
                             ui.vertical(|ui| {
@@ -450,6 +464,14 @@ impl App {
                                                 );
                                             }
                                         });
+                                    ui.end_row();
+                                    ui.label(format!("Size {}%", d.scale));
+                                    ui.add(
+                                        Slider::new(&mut d.scale, 25..=100)
+                                            .suffix("%")
+                                            .show_value(false),
+                                    )
+                                    .on_hover_text(format!("{}%", d.scale));
                                     ui.end_row();
                                     ui.label("Rotation");
                                     rotation(ui, &mut d.profile.rotation);
@@ -515,14 +537,18 @@ impl App {
                 let t = self.thumb(path);
                 ui.vertical(|ui| {
                     ui.set_width(width);
-                    if show_img(ui, t.as_ref(), vec2(width, width * 0.58), &Fit::Fill)
+                    if show_img(ui, t.as_ref(), vec2(width, width * 0.58), &Fit::Fill, 100)
                         .on_hover_text(path.display().to_string())
                         .clicked()
                     {
                         if recent {
                             self.page = 1
                         } else {
-                            self.add(path.clone(), Some(self.selected));
+                            // Reuse the existing thumbnail. Dropping it here used to re-decode the GIF during a switch.
+                            self.cfg.panels[self.selected].file = Some(path.clone());
+                            self.cfg.panels[self.selected].enabled = true;
+                            self.cfg.files.retain(|p| p != path);
+                            self.cfg.files.insert(0, path.clone());
                             self.page = 0
                         }
                     }
@@ -743,7 +769,7 @@ impl Drop for App {
         let mut workers = std::mem::take(&mut self.workers);
         workers.extend(self.draft.test.take());
         for w in &workers {
-            let _ = w._stop.send(());
+            let _ = w.control.send(None);
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(1500);
         while std::time::Instant::now() < deadline

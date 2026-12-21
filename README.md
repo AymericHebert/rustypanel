@@ -8,9 +8,9 @@ A Rust utility for cooler LCD wallpapers on Windows 10 and 11 x64. This is a har
 
 1. Exit LcdWall and any vendor screen software using the same USB interface. Leave your fan and pump configuration alone.
 2. Run `rustypanel.exe`. Check the display status. The built-in profiles cover LOVINGCOOL (USB serial, VID 33C3, automatic resolution when playback starts) and Thermalright Trofeo Vision 1920 × 462 (WinUSB, 0416:5408).
-3. Drag a local picture onto a display or choose **Change wallpaper**. Try **Contain** to keep the whole picture visible. Rotation defaults to the value inferred from the LCD.
+3. Drag a local picture onto a display or choose **Change wallpaper**. **Contain** keeps the whole picture visible. **Fill** crops the edges. The **Size** slider centers the image at 25–100% while keeping the LCD buffer at its target dimensions. Upgrading from 0.1.1 changes the built-in LOVINGCOOL profile from Fill to Contain by default. Rotation defaults to the value inferred from the LCD.
 4. In **Library**, select a target display and click a thumbnail. Files are referenced in place. Removing a library shortcut keeps the original.
-5. Closing the window keeps playback running by default. Click the tray icon or choose **Open RustyPanel** to restore the window. Use the tray menu to exit. Change startup, close behavior and appearance in Settings.
+5. Closing the window keeps playback running by default. Click the tray icon or choose **Open RustyPanel** to restore the window. Use the tray menu to exit. If the main window stops responding for six seconds after you choose Exit, the tray terminates the process. Unsaved changes may be lost. Change startup, close behavior and appearance in Settings.
 
 Settings are stored under the user's roaming application data folder in RustyPanel/config/settings.json. Startup is opt-in and uses the current user's Windows Run key. Disable it before moving or deleting the executable.
 

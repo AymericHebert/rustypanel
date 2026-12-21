@@ -18,28 +18,38 @@ impl Job {
     fn set(&self, msg: &str) {
         *self.status.lock().unwrap() = msg.to_string()
     }
-    pub fn run(&self, stop: Receiver<()>) {
-        while matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
-            && self.display.enabled
-        {
-            match self.play(&stop) {
-                Ok(()) => break,
-                Err(e) => self.set(&e.to_string()),
-            }
-            if self.test
-                || !matches!(
-                    stop.recv_timeout(Duration::from_secs(4)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                )
-            {
-                break;
+    pub fn run(mut self, rx: Receiver<Option<Display>>) {
+        let mut device = None;
+        while self.display.enabled {
+            let result = self.play(&rx, &mut device);
+            match result {
+                Ok(Some(next)) => self.display = next,
+                Ok(None) => return,
+                Err(e) => {
+                    device.take();
+                    self.set(&e.to_string());
+                    if self.test {
+                        return;
+                    }
+                    if let Some(change) = change(&rx, Duration::from_secs(4)) {
+                        match change {
+                            Some(d) => self.display = d,
+                            None => return,
+                        }
+                    }
+                }
             }
         }
     }
-    fn play(&self, stop: &Receiver<()>) -> Result<()> {
+    fn play(
+        &self,
+        rx: &Receiver<Option<Display>>,
+        connection: &mut Option<Device>,
+    ) -> Result<Option<Display>> {
         let d = &self.display;
         let p = &d.profile;
         if !self.test && d.file.is_none() {
+            connection.take();
             loop {
                 let found = crate::device::devices().into_iter().any(|(v, id)| {
                     v == p.vid && p.pid.map_or(!self.excluded.contains(&(v, id)), |x| x == id)
@@ -49,22 +59,19 @@ impl Job {
                 } else {
                     "Disconnected"
                 });
-                if !matches!(
-                    stop.recv_timeout(Duration::from_secs(4)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    return Ok(());
+                if let Some(next) = change(rx, Duration::from_secs(4)) {
+                    return Ok(next);
                 }
             }
         }
-        // Let the previous writer release its USB handle after a profile change.
-        if !matches!(
-            stop.recv_timeout(Duration::from_millis(180)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ) {
-            return Ok(());
+        if connection.is_none() {
+            if let Some(next) = change(rx, Duration::from_millis(180)) {
+                return Ok(next);
+            }
+            *connection = Some(Device::open(p, &self.excluded)?);
         }
-        let mut dev = Device::open(p, &self.excluded)?;
+        let dev = connection.as_mut().unwrap();
+        self.set("Preparing wallpaper…");
         let (width, height) = dev.size;
         *self.resolution.lock().unwrap() = Some(dev.size);
         let angle = p.rotation.unwrap_or(dev.angle);
@@ -74,8 +81,7 @@ impl Job {
         } else if let Some(file) = &d.file {
             frames(file, width, height)?
         } else {
-            self.set("Connected · choose wallpaper");
-            return Ok(());
+            return Ok(None);
         };
         let mut cache = tempfile::tempfile()?;
         let mut index = Vec::new();
@@ -86,8 +92,8 @@ impl Job {
         let mut duration = 0u32;
         loop {
             let start = Instant::now();
-            if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-                return Ok(());
+            if let Some(next) = change(rx, Duration::ZERO) {
+                return Ok(next);
             }
             if preparing {
                 if let Some(item) = source.next() {
@@ -102,7 +108,7 @@ impl Job {
                         1
                     };
                     let (w, h) = canvas(width, height, dev.angle, angle);
-                    let rgb = fit(&im, w / scale, h / scale, &d.fit);
+                    let rgb = render(&im, w / scale, h / scale, &d.fit, d.scale);
                     let limit = if delay > 0 {
                         dev.limit.min(300000)
                     } else {
@@ -137,6 +143,9 @@ impl Job {
                 }
                 cursor = (cursor + 1) % index.len();
             }
+            if let Some(next) = change(rx, Duration::ZERO) {
+                return Ok(next);
+            }
             if d.stats && !self.test {
                 let im = image::load_from_memory(&frame)?;
                 let mut canvas = match angle {
@@ -162,14 +171,10 @@ impl Job {
             while duration > 0 {
                 let ms = duration.min(1000);
                 duration -= ms;
-                if !matches!(
-                    stop.recv_timeout(
-                        Duration::from_millis(ms as u64)
-                            .saturating_sub(start.elapsed().min(Duration::from_millis(200)))
-                    ),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    return Ok(());
+                let timeout = Duration::from_millis(ms as u64)
+                    .saturating_sub(start.elapsed().min(Duration::from_millis(200)));
+                if let Some(next) = change(rx, timeout) {
+                    return Ok(next);
                 }
                 if duration > 0 && !d.stats {
                     dev.send(&frame)?
@@ -177,6 +182,39 @@ impl Job {
             }
         }
     }
+}
+// Timeout means keep playing. A queued None or a closed channel stops the
+// writer. Coalesce fast selections so a slider drag does not enqueue renders.
+fn change(rx: &Receiver<Option<Display>>, wait: Duration) -> Option<Option<Display>> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut next = match rx.recv_timeout(wait) {
+        Ok(v) => v,
+        Err(RecvTimeoutError::Timeout) => return None,
+        Err(RecvTimeoutError::Disconnected) => return Some(None),
+    };
+    while next.is_some() {
+        match rx.try_recv() {
+            Ok(v) => next = v,
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(_) => return Some(None),
+        }
+    }
+    Some(next)
+}
+#[cfg(test)]
+#[test]
+fn latest_selection_and_shutdown() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut d = Display::from(Profile::builtins().remove(0));
+    for name in ["one.gif", "two.png", "three.gif"] {
+        d.file = Some(name.into());
+        tx.send(Some(d.clone())).unwrap();
+    }
+    assert_eq!(change(&rx, Duration::ZERO), Some(Some(d.clone())));
+    assert_eq!(change(&rx, Duration::ZERO), None);
+    tx.send(Some(d)).unwrap();
+    tx.send(None).unwrap();
+    assert_eq!(change(&rx, Duration::from_secs(5)), Some(None));
 }
 #[derive(Default)]
 struct Cpu {

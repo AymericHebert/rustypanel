@@ -16,7 +16,10 @@ pub fn canvas(w: u32, h: u32, auto: u16, angle: u16) -> (u32, u32) {
     }
 }
 pub fn fit(im: &Img, w: u32, h: u32, mode: &Fit) -> Img {
-    let f = FilterType::Triangle;
+    if (im.width(), im.height()) == (w, h) {
+        return im.clone();
+    }
+    let f = FilterType::Lanczos3;
     match mode {
         Fit::Fill => im.resize_to_fill(w, h, f),
         Fit::Stretch => im.resize_exact(w, h, f),
@@ -32,6 +35,22 @@ pub fn fit(im: &Img, w: u32, h: u32, mode: &Fit) -> Img {
             out
         }
     }
+}
+// Keep the wire resolution fixed. Some LCDs magnify small JPEG buffers.
+pub fn render(im: &Img, w: u32, h: u32, mode: &Fit, scale: u8) -> Img {
+    let pct = u32::from(scale.clamp(25, 100));
+    if pct == 100 {
+        return fit(im, w, h, mode);
+    }
+    let (sw, sh) = ((w * pct / 100).max(1), (h * pct / 100).max(1));
+    let mut frame = Img::new_rgb8(w, h);
+    image::imageops::overlay(
+        &mut frame,
+        &fit(im, sw, sh, mode),
+        ((w - sw) / 2) as i64,
+        ((h - sh) / 2) as i64,
+    );
+    frame
 }
 pub fn pattern(w: u32, h: u32) -> Img {
     let colors = [
@@ -192,9 +211,19 @@ pub fn encode(img: &Img, angle: u16, max: usize) -> Result<Vec<u8>> {
         _ => img.to_rgb8().into(),
     };
     let rgb = rotated.into_rgb8();
-    for quality in [91, 82, 70, 55, 40, 25, 12, 5] {
+    for quality in [
+        95, 92, 89, 86, 82, 77, 72, 66, 60, 54, 48, 42, 36, 30, 24, 18, 12, 6,
+    ] {
         let mut buf = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality).encode_image(&rgb)?;
+        // Baseline JPEG with 16x16 MCUs, like the Windows GDI+ encoder.
+        let mut encoder = jpeg_encoder::Encoder::new(&mut buf, quality);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+        encoder.encode(
+            rgb.as_raw(),
+            rgb.width().try_into()?,
+            rgb.height().try_into()?,
+            jpeg_encoder::ColorType::Rgb,
+        )?;
         if buf.len() <= max {
             return Ok(buf);
         }
@@ -204,6 +233,19 @@ pub fn encode(img: &Img, angle: u16, max: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_frame_and_sampling() {
+        let im = Img::ImageRgb8(RgbImage::from_pixel(480, 480, Rgb([255; 3])));
+        let scaled = render(&im, 480, 480, &Fit::Contain, 75);
+        let bytes = encode(&scaled, 270, 81920).unwrap();
+        let start = bytes.windows(2).position(|b| b == [255, 192]).unwrap();
+        assert_eq!(bytes[start + 11], 0x22);
+        let frame = image::load_from_memory(&bytes).unwrap().into_rgb8();
+        assert_eq!(frame.dimensions(), (480, 480));
+        for x in [0, 55, 65, 240, 410, 425, 479] {
+            assert_eq!(frame.get_pixel(x, 240)[0] > 128, (60..420).contains(&x));
+        }
+    }
     #[test]
     fn canvas_size() {
         assert_eq!(canvas(1920, 462, 180, 90), (462, 1920));

@@ -6,7 +6,7 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsIconic, PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    IsIconic, PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
 };
 
 pub static EXIT: AtomicBool = AtomicBool::new(false);
@@ -20,7 +20,7 @@ fn activate(window: isize, exit: bool) {
     }
     // The tray belongs to the app and is dropped before the root window.
     unsafe {
-        ShowWindow(
+        ShowWindowAsync(
             hwnd,
             if IsIconic(hwnd) != 0 {
                 SW_RESTORE
@@ -35,11 +35,52 @@ fn activate(window: isize, exit: bool) {
         }
     }
 }
-pub fn tray(cc: &eframe::CreationContext<'_>) -> Result<TrayIcon> {
+pub struct Tray(u32);
+impl Drop for Tray {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        unsafe {
+            PostThreadMessageW(self.0, WM_QUIT, 0, 0);
+        }
+    }
+}
+
+// The notification icon owns a separate message queue. It must remain usable
+// even while the graphics driver, shell dialog or main event loop is blocked.
+pub fn tray(cc: &eframe::CreationContext<'_>) -> Result<Tray> {
     let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
         bail!("Cannot get RustyPanel window")
     };
     let window = handle.hwnd.get();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("notification area".into())
+        .spawn(move || {
+            use windows_sys::Win32::{
+                System::Threading::GetCurrentThreadId,
+                UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage},
+            };
+            let _icon = match build_icon(window) {
+                Ok(icon) => icon,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            unsafe {
+                if tx.send(Ok(GetCurrentThreadId())).is_err() {
+                    return;
+                }
+                let mut msg = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        })?;
+    Ok(Tray(rx.recv_timeout(std::time::Duration::from_secs(4))??))
+}
+fn build_icon(window: isize) -> Result<TrayIcon> {
     let menu = Menu::new();
     let open = MenuItem::new("Open RustyPanel", true, None);
     let quit = MenuItem::new("Exit", true, None);
@@ -47,14 +88,21 @@ pub fn tray(cc: &eframe::CreationContext<'_>) -> Result<TrayIcon> {
     menu.append(&quit)?;
     let quit_id = quit.id().clone();
     let open_id = open.id().clone();
-    let ctx = cc.egui_ctx.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         if e.id == open_id || e.id == quit_id {
+            if e.id == quit_id {
+                // Explicit Exit only. Normal shutdown allows 1.5s for the
+                // writers. If the UI never handles WM_CLOSE, still honor Exit.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    if EXIT.load(Ordering::Acquire) {
+                        std::process::exit(0)
+                    }
+                });
+            }
             activate(window, e.id == quit_id);
-            ctx.request_repaint();
         }
     }));
-    let ctx = cc.egui_ctx.clone();
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
         if matches!(
             e,
@@ -68,7 +116,6 @@ pub fn tray(cc: &eframe::CreationContext<'_>) -> Result<TrayIcon> {
             }
         ) {
             activate(window, false);
-            ctx.request_repaint();
         }
     }));
     let im = image::load_from_memory(super::ICON)?.into_rgba8();
@@ -103,6 +150,10 @@ fn hidden_window_can_be_reopened_and_closed() {
         assert!(!hwnd.is_null());
         assert_eq!(IsWindowVisible(hwnd), 0);
         activate(hwnd as isize, false);
+        let mut pending = std::mem::zeroed();
+        while PeekMessageW(&mut pending, hwnd, 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&pending);
+        }
         assert_ne!(IsWindowVisible(hwnd), 0);
         assert!(!EXIT.load(Ordering::Acquire));
         ShowWindow(hwnd, SW_HIDE);

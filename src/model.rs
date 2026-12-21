@@ -64,8 +64,8 @@ impl Profile {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Fit {
-    #[default]
     Fill,
+    #[default]
     Contain,
     Stretch,
 }
@@ -74,15 +74,21 @@ pub struct Display {
     pub profile: Profile,
     pub file: Option<PathBuf>,
     pub fit: Fit,
+    #[serde(default = "full_size")]
+    pub scale: u8,
     pub enabled: bool,
     pub stats: bool,
+}
+fn full_size() -> u8 {
+    100
 }
 impl From<Profile> for Display {
     fn from(profile: Profile) -> Self {
         Self {
             profile,
             file: None,
-            fit: Fit::Fill,
+            fit: Fit::Contain,
+            scale: 100,
             enabled: true,
             stats: false,
         }
@@ -175,4 +181,41 @@ mod tests {
         p.height = 0;
         assert!(p.validate().is_err());
     }
+}
+
+impl Settings {
+    pub fn load(bytes: &[u8]) -> serde_json::Result<Self> {
+        // v0.1.1 defaulted to a center crop. Migrate that default on the
+        // adaptive LOVINGCOOL panel only. Respect subsequent fit choices.
+        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        let old = json["panels"][0].get("scale").is_none();
+        let mut cfg: Self = serde_json::from_value(json)?;
+        if old
+            && let Some(panel) = cfg.panels.first_mut()
+            && panel.profile.protocol == Protocol::LovingCool
+            && panel.profile.pid.is_none()
+            && panel.fit == Fit::Fill
+        {
+            panel.fit = Fit::Contain;
+        }
+        Ok(cfg)
+    }
+}
+
+#[test]
+fn migrate_old_crop_once() {
+    let mut json = serde_json::to_value(Settings::default()).unwrap();
+    json["panels"][0]["fit"] = "Fill".into();
+    json["panels"][0].as_object_mut().unwrap().remove("scale");
+    let mut cfg = Settings::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(cfg.panels[0].scale, 100);
+    assert_eq!(cfg.panels[0].fit, Fit::Contain);
+    cfg.panels[0].fit = Fit::Fill;
+    assert_eq!(
+        Settings::load(&serde_json::to_vec(&cfg).unwrap())
+            .unwrap()
+            .panels[0]
+            .fit,
+        Fit::Fill
+    );
 }
