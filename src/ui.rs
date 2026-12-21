@@ -14,6 +14,7 @@ pub enum Action {
     Rotate(usize),
     Stats,
     Power(usize),
+    Reconnect(usize),
     Add,
     Folder,
     Vendor,
@@ -269,6 +270,14 @@ impl View {
                 WHITE,
                 false,
             );
+            if i == 0 && d.enabled {
+                button(
+                    rect(tx + tw - 106, a, 102, 27),
+                    "Reconnect",
+                    false,
+                    Action::Reconnect(i),
+                );
+            }
             let b = a + 109;
             button(rect(tx, b, 116, 35), "Choose file…", true, Action::Pick(i));
             button(

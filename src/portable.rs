@@ -55,6 +55,10 @@ impl Config {
             } else {
                 p
             });
+            d.argus_path = values
+                .get("stats.argus_path")
+                .filter(|p| !p.is_empty())
+                .map(|p| base.join(p));
             d.enabled = get("enabled") != "0";
             if !get("image").is_empty() {
                 d.file = Some(base.join(get("image")))

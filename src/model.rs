@@ -73,6 +73,8 @@ pub struct Display {
     pub interval: u64,
     pub min_frame: Option<u64>,
     pub anim_percent: Option<u32>,
+    pub reconnect: u64,
+    pub argus_path: Option<PathBuf>,
     pub port: Option<String>,
 }
 impl From<Profile> for Display {
@@ -87,6 +89,8 @@ impl From<Profile> for Display {
             interval: 1000,
             min_frame: None,
             anim_percent: None,
+            reconnect: 0,
+            argus_path: None,
             port: None,
         }
     }

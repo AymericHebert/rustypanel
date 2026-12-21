@@ -80,6 +80,17 @@ pub fn render(
     limit: usize,
     quality: &mut u32,
 ) -> Result<Vec<u8>> {
+    render_stats(im, w, h, rotation, limit, quality, None)
+}
+pub fn render_stats(
+    im: &image::DynamicImage,
+    w: u32,
+    h: u32,
+    rotation: u16,
+    limit: usize,
+    quality: &mut u32,
+    stats: Option<(&crate::sensors::Sample, u32, bool)>,
+) -> Result<Vec<u8>> {
     static INIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     check(*INIT.get_or_init(|| unsafe {
         let mut token = 0;
@@ -155,7 +166,11 @@ pub fn render(
                 attr,
                 0,
                 null_mut(),
-            ))
+            ))?;
+            if let Some((sample, size, top)) = stats {
+                draw_stats(g, w, h, sample, size, top)?;
+            }
+            Ok(())
         })();
         if !attr.is_null() {
             GdipDisposeImageAttributes(attr);
@@ -181,4 +196,186 @@ fn gdiplus_roundtrip() {
     assert_eq!(&data[..2], &[255, 216]);
     let out = image::load_from_memory(&data).unwrap();
     assert_eq!((out.width(), out.height()), (320, 480));
+}
+
+fn draw_stats(
+    g: *mut GpGraphics,
+    w: i32,
+    h: i32,
+    sample: &crate::sensors::Sample,
+    size: u32,
+    top: bool,
+) -> Result<()> {
+    let unit = w.min(h) as f32 / 480.0 * size as f32 / 100.0;
+    let height = 104.0 * unit;
+    let y = if top { 0.0 } else { h as f32 - height };
+    let width = w as f32;
+    let accent = 0xffbe78ff;
+    let fill = |color, x, y, w, h| unsafe {
+        let mut brush = null_mut();
+        check(GdipCreateSolidFill(color, &mut brush))?;
+        let result = check(GdipFillRectangle(g, brush.cast(), x, y, w, h));
+        GdipDeleteBrush(brush.cast());
+        result
+    };
+    let text = |value: String,
+                family: &str,
+                style: i32,
+                px: f32,
+                color: u32,
+                x: f32,
+                y: f32,
+                width: f32,
+                right: bool| unsafe {
+        let family_name: Vec<_> = family.encode_utf16().chain([0]).collect();
+        let mut family = null_mut();
+        let mut font = null_mut();
+        let mut brush = null_mut();
+        let mut fmt = null_mut();
+        let result = (|| {
+            check(GdipCreateFontFamilyFromName(
+                family_name.as_ptr(),
+                null_mut(),
+                &mut family,
+            ))?;
+            check(GdipCreateFont(
+                family,
+                px * unit,
+                style,
+                UnitPixel,
+                &mut font,
+            ))?;
+            check(GdipCreateSolidFill(color, &mut brush))?;
+            check(GdipCreateStringFormat(0, 0, &mut fmt))?;
+            if right {
+                check(GdipSetStringFormatAlign(fmt, StringAlignmentFar))?;
+            }
+            let chars: Vec<_> = value.encode_utf16().collect();
+            let rect = RectF {
+                X: x,
+                Y: y,
+                Width: width,
+                Height: px * unit * 1.55,
+            };
+            check(GdipDrawString(
+                g,
+                chars.as_ptr(),
+                chars.len() as i32,
+                font,
+                &rect,
+                fmt,
+                brush.cast(),
+            ))
+        })();
+        if !fmt.is_null() {
+            GdipDeleteStringFormat(fmt);
+        }
+        if !brush.is_null() {
+            GdipDeleteBrush(brush.cast());
+        }
+        if !font.is_null() {
+            GdipDeleteFont(font);
+        }
+        if !family.is_null() {
+            GdipDeleteFontFamily(family);
+        }
+        result
+    };
+    unsafe {
+        check(GdipSetTextRenderingHint(
+            g,
+            TextRenderingHintAntiAliasGridFit,
+        ))?;
+    }
+    fill(0xb908040e, 0.0, y, width, height)?;
+    let stroke = (3.0 * unit).max(2.0);
+    fill(
+        accent,
+        0.0,
+        if top { height - stroke } else { y },
+        width,
+        stroke,
+    )?;
+    let half = width / 2.0;
+    let pad = 22.0 * unit;
+    fill(
+        0x46be78ff,
+        half - unit,
+        y + 16.0 * unit,
+        (2.0 * unit).max(1.0),
+        height - 32.0 * unit,
+    )?;
+    for (name, x, temp, load) in [
+        ("CPU", 0.0, sample.cpu_temp, sample.cpu),
+        ("GPU", half, sample.gpu_temp, sample.gpu),
+    ] {
+        text(
+            name.into(),
+            "Segoe UI Semibold",
+            0,
+            17.0,
+            accent,
+            x + pad,
+            y + 12.0 * unit,
+            half - pad,
+            false,
+        )?;
+        text(
+            temp.map_or("--°".into(), |v| format!("{v:.0}°")),
+            "Segoe UI",
+            1,
+            40.0,
+            0xffffffff,
+            x + pad - 3.0 * unit,
+            y + 30.0 * unit,
+            half - pad,
+            false,
+        )?;
+        text(
+            load.map_or("--%".into(), |v| format!("{v:.0}%")),
+            "Segoe UI Semibold",
+            0,
+            22.0,
+            0xffdcdcdc,
+            x,
+            y + 44.0 * unit,
+            half - pad,
+            true,
+        )?;
+        let by = y + height - 18.0 * unit;
+        let bw = half - 2.0 * pad;
+        fill(0x3cffffff, x + pad, by, bw, 6.0 * unit)?;
+        if let Some(load) = load {
+            fill(
+                accent,
+                x + pad,
+                by,
+                bw * (load.clamp(0.0, 100.0) / 100.0) as f32,
+                6.0 * unit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stats_bar_on_either_edge() {
+    let img = image::DynamicImage::new_rgb8(480, 480);
+    let sample = crate::sensors::Sample {
+        cpu: Some(50.),
+        cpu_temp: Some(65.),
+        ..Default::default()
+    };
+    for top in [true, false] {
+        let bytes =
+            render_stats(&img, 480, 480, 0, 81920, &mut 92, Some((&sample, 100, top))).unwrap();
+        let frame = image::load_from_memory(&bytes).unwrap().into_rgb8();
+        let y = if top { 88 } else { 464 };
+        let bar = frame.get_pixel(40, y).0;
+        assert!(
+            bar[0] > 140 && bar[2] > 190 && bar[1] < 160,
+            "missing usage bar {bar:?}"
+        );
+        assert!(frame.get_pixel(40, 479 - y).0.iter().all(|v| *v < 16));
+    }
 }

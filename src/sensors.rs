@@ -11,12 +11,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[derive(Default)]
-struct Sample {
-    cpu: Option<f64>,
-    cpu_temp: Option<f64>,
-    gpu: Option<f64>,
-    gpu_temp: Option<f64>,
+#[derive(Default, Clone, Debug)]
+pub struct Sample {
+    pub cpu: Option<f64>,
+    pub cpu_temp: Option<f64>,
+    pub gpu: Option<f64>,
+    pub gpu_temp: Option<f64>,
 }
 fn num(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| {
@@ -105,15 +105,21 @@ impl Drop for Bridge {
     }
 }
 impl Bridge {
-    fn open() -> Result<Self> {
-        let exe = [
-            ("ProgramFiles", r"Argus\argus.exe"),
-            ("LOCALAPPDATA", r"Programs\Argus\argus.exe"),
-        ]
-        .into_iter()
-        .filter_map(|(var, sub)| Some(PathBuf::from(std::env::var_os(var)?).join(sub)))
-        .find(|p| p.is_file())
-        .context("Argus unavailable")?;
+    fn open(configured: Option<&PathBuf>) -> Result<Self> {
+        let exe = configured
+            .cloned()
+            .filter(|p| p.is_file())
+            .or_else(running_argus)
+            .or_else(|| {
+                [
+                    ("ProgramFiles", r"Argus\argus.exe"),
+                    ("LOCALAPPDATA", r"Programs\Argus\argus.exe"),
+                ]
+                .into_iter()
+                .filter_map(|(var, sub)| Some(PathBuf::from(std::env::var_os(var)?).join(sub)))
+                .find(|p| p.is_file())
+            })
+            .context("Argus unavailable")?;
         let mut child = Command::new(exe)
             .arg("--mcp")
             .creation_flags(0x08000000)
@@ -168,8 +174,8 @@ unsafe extern "system" {
 }
 pub struct Monitor {
     stop: mpsc::Sender<()>,
-    rx: Receiver<String>,
-    label: String,
+    rx: Receiver<Sample>,
+    latest: Sample,
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -177,7 +183,7 @@ impl Drop for Monitor {
     }
 }
 impl Monitor {
-    pub fn start() -> Self {
+    pub fn start(configured: Option<PathBuf>) -> Self {
         let (stop, done) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -186,7 +192,7 @@ impl Monitor {
             let mut retry = Instant::now();
             loop {
                 if bridge.is_none() && Instant::now() >= retry {
-                    bridge = Bridge::open().ok();
+                    bridge = Bridge::open(configured.as_ref()).ok();
                     retry = Instant::now() + Duration::from_secs(15);
                 }
                 let mut s = bridge
@@ -194,8 +200,16 @@ impl Monitor {
                     .and_then(|b| b.read().ok())
                     .unwrap_or_else(|| {
                         bridge = None;
-                        Sample::lhm().unwrap_or_default()
+                        Sample::default()
                     });
+                if s.cpu_temp.is_none()
+                    && let Ok(other) = Sample::lhm()
+                {
+                    s.cpu_temp = other.cpu_temp;
+                    s.cpu = s.cpu.or(other.cpu);
+                    s.gpu = s.gpu.or(other.gpu);
+                    s.gpu_temp = s.gpu_temp.or(other.gpu_temp);
+                }
                 let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
                 if unsafe { GetSystemTimes(&mut a, &mut b, &mut c) } != 0 {
                     if let Some((idle, total)) = last {
@@ -212,25 +226,7 @@ impl Monitor {
                     s.gpu = s.gpu.or(load);
                     s.gpu_temp = s.gpu_temp.or(temp);
                 }
-                let mut label = String::from("CPU");
-                if let Some(v) = s.cpu {
-                    label.push_str(&format!(" {v:.0}%"))
-                } else {
-                    label.push_str(" ...")
-                }
-                if let Some(v) = s.cpu_temp {
-                    label.push_str(&format!(" {v:.0}C"))
-                }
-                if s.gpu.is_some() || s.gpu_temp.is_some() {
-                    label.push_str("  GPU")
-                }
-                if let Some(v) = s.gpu {
-                    label.push_str(&format!(" {v:.0}%"))
-                }
-                if let Some(v) = s.gpu_temp {
-                    label.push_str(&format!(" {v:.0}C"))
-                }
-                if tx.send(label).is_err() || done.recv_timeout(Duration::from_secs(1)).is_ok() {
+                if tx.send(s).is_err() || done.recv_timeout(Duration::from_secs(1)).is_ok() {
                     break;
                 }
             }
@@ -238,14 +234,14 @@ impl Monitor {
         Self {
             stop,
             rx,
-            label: "CPU ...".into(),
+            latest: Sample::default(),
         }
     }
-    pub fn text(&mut self) -> &str {
+    pub fn sample(&mut self) -> &Sample {
         if let Some(value) = self.rx.try_iter().last() {
-            self.label = value
+            self.latest = value
         }
-        &self.label
+        &self.latest
     }
 }
 #[test]
@@ -301,5 +297,52 @@ fn gpu() -> Option<(Option<f64>, Option<f64>)> {
         let g = (load(handle, &mut utilization) == 0).then_some(utilization[0] as f64);
         let temperature = (temp(handle, 0, &mut t) == 0).then_some(t as f64);
         Some((g, temperature))
+    }
+}
+
+fn running_argus() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        Foundation::*,
+        System::{Diagnostics::ToolHelp::*, Threading::*},
+    };
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut available = Process32FirstW(snapshot, &mut entry);
+        let mut found = None;
+        while available != 0 {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case("argus.exe") {
+                let process =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                if !process.is_null() {
+                    let mut buf = vec![0; 32768];
+                    let mut n = buf.len() as u32;
+                    if QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut n) != 0 {
+                        found = Some(PathBuf::from(std::ffi::OsString::from_wide(
+                            &buf[..n as usize],
+                        )));
+                    }
+                    CloseHandle(process);
+                    if found.is_some() {
+                        break;
+                    }
+                }
+            }
+            available = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        found
     }
 }

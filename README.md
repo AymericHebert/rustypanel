@@ -1,4 +1,4 @@
-# RustyPanel 0.2.0
+# RustyPanel 0.2.1
 
 <img src="assets/layers.svg" alt="Layers" width="88">
 
@@ -17,7 +17,9 @@ LOVINGCOOL uses USB serial VID 33C3, the device-reported dimensions and automati
 
 GIF and Thermalright ZT animations are prepared before playback. Up to 1,800 packets are cached per selection under %LOCALAPPDATA%\\RustyPanel\\frames. Exit before clearing that folder. Video needs ffmpeg.exe beside the app or on PATH and uses the first 90 seconds at 20 fps. HEIC and AVIF also require a compatible FFmpeg. No automatic software installation or vendor task changes.
 
-Optional LOVINGCOOL stats query Argus in its standard install locations using its local read-only bridge, then try LibreHardwareMonitor on localhost port 8085. Windows CPU usage and NVIDIA NVML readings fill gaps. Custom Argus paths, the welcome and vendor conflict banners and automatic video tool setup are absent from this build.
+The LOVINGCOOL card shows the COM port and the underlying error when a connection fails. Reconnect closes and reopens the connection. If opening or the handshake fails, Reconnect requests a restart of the matching LCD device through Windows. Windows may prompt for administrator approval. After an interrupted session RustyPanel first tries to reopen the port, then attempts one device restart using its existing permissions if the previous device instance matches. It retries the connection every five seconds.
+
+The stats bar follows LcdWall's CPU and GPU layout. CPU temperature comes from Argus or LibreHardwareMonitor. RustyPanel checks stats.argus_path in the portable INI, the running Argus process and the standard installation folders. In Argus enable AI access and kernel sensors for package temperature. RustyPanel also checks LibreHardwareMonitor's local web server on port 8085 for a missing temperature. Missing readings display as dashes.
 
 ## Compatible models
 

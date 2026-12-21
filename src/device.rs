@@ -196,7 +196,7 @@ pub struct Device {
     pub modern: bool,
 }
 impl Device {
-    pub fn open(display: &Display) -> Result<Self> {
+    pub fn open(display: &Display, recovery: &mut crate::recovery::Recovery) -> Result<Self> {
         let p = &display.profile;
         if p.protocol == Protocol::Thermalright {
             let b = Bulk::open(p)?;
@@ -230,10 +230,29 @@ impl Device {
             });
         }
         let port=serialport::available_ports()?.into_iter().find(|d|matches!(&d.port_type,SerialPortType::UsbPort(u) if u.vid==p.vid && p.pid.is_none_or(|id|id==u.pid) && display.port.as_ref().is_none_or(|port|port.eq_ignore_ascii_case(&d.port_name)))).context("Disconnected")?;
-        let mut s = serialport::new(port.port_name, 2000000)
+        let SerialPortType::UsbPort(info) = port.port_type else {
+            bail!("Invalid USB port")
+        };
+        let name = port.port_name;
+        match Self::open_serial(&name, p) {
+            Ok(device) => {
+                recovery.opened(&name, info.vid, info.pid);
+                Ok(device)
+            }
+            Err(error) => {
+                let hint = recovery.recover(&name, info.vid, info.pid)?;
+                bail!(
+                    "{name}: {error:#}{}",
+                    hint.map(|v| format!(" · {v}")).unwrap_or_default()
+                )
+            }
+        }
+    }
+    fn open_serial(name: &str, p: &Profile) -> Result<Self> {
+        let mut s = serialport::new(name, 2000000)
             .timeout(Duration::from_millis(100))
             .open()
-            .context("Port busy. Close LOVINGCOOL MONITOR")?;
+            .context("Open failed")?;
         s.write_data_terminal_ready(true)?;
         sleep(Duration::from_millis(300));
         s.write_all(&[255, 217, 255, 217])?;
@@ -316,6 +335,12 @@ impl Device {
     }
 }
 impl Device {
+    pub fn port(&self) -> Option<String> {
+        match &self.link {
+            Link::Serial(s, ..) => s.name(),
+            _ => None,
+        }
+    }
     pub fn shutdown(&mut self) {
         if let Link::Serial(s, v, _) = &mut self.link {
             if *v >= 2.8 {

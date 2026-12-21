@@ -18,6 +18,7 @@ pub fn start(mut d: Display) -> Worker {
     let (tx, rx) = channel();
     let (state, states) = channel();
     let thread = thread::spawn(move || {
+        let mut recovery = crate::recovery::Recovery::new();
         let mut dev = None;
         loop {
             let mut pending = None;
@@ -25,7 +26,7 @@ pub fn start(mut d: Display) -> Worker {
                 let _ = state.send("Connecting…".into());
                 let result = (|| -> Result<()> {
                     if dev.is_none() {
-                        dev = Some(Device::open(&d)?)
+                        dev = Some(Device::open(&d, &mut recovery)?)
                     }
                     let mut next = |duration| {
                         pending = change(&rx, duration);
@@ -36,7 +37,7 @@ pub fn start(mut d: Display) -> Worker {
                 if pending.is_none()
                     && let Err(e) = result
                 {
-                    let _ = state.send(format!("{e}"));
+                    let _ = state.send(format!("{e:#}"));
                     dev = None;
                 }
                 Duration::from_secs(5)
@@ -46,10 +47,19 @@ pub fn start(mut d: Display) -> Worker {
                 Duration::from_secs(86400)
             };
             match pending.or_else(|| change(&rx, wait)) {
-                Some(Some(new)) => d = new,
+                Some(Some(new)) => {
+                    if d.reconnect != new.reconnect {
+                        drop(dev.take());
+                        recovery.manual = true;
+                    }
+                    d = new;
+                }
                 Some(None) => {
                     if let Some(mut device) = dev {
                         device.shutdown()
+                    }
+                    if d.profile.protocol == Protocol::LovingCool {
+                        recovery.clean();
                     }
                     break;
                 }
@@ -132,7 +142,11 @@ pub(crate) fn stream(
     })?;
     let count = frames.len();
     let mut i = 0;
-    let mut monitor = (d.stats && lc).then(crate::sensors::Monitor::start);
+    let port = dev
+        .port()
+        .map(|name| format!("    {name}"))
+        .unwrap_or_default();
+    let mut monitor = (d.stats && lc).then(|| crate::sensors::Monitor::start(d.argus_path.clone()));
     while !next(Duration::ZERO) {
         let now = Instant::now();
         let delay = frames.read(i)? as u64;
@@ -145,16 +159,24 @@ pub(crate) fn stream(
                 bytes
             };
             let img = image::load_from_memory(jpeg)?;
-            let mut visible = match rot {
+            let visible = match rot {
                 90 => img.rotate270(),
                 180 => img.rotate180(),
                 270 => img.rotate90(),
                 _ => img,
             }
             .into_rgb8();
-            label(&mut visible, cpu.text(), d.top, d.size);
+
             let (w, h) = visible.dimensions();
-            let out = imaging::render(&visible.into(), w, h, rot, dev.limit, &mut 92)?;
+            let out = imaging::render_stats(
+                &visible.into(),
+                w,
+                h,
+                rot,
+                dev.limit,
+                &mut 90,
+                Some((cpu.sample(), d.size, d.top)),
+            )?;
             dev.send(&packet(&out, kind, dev.modern))?
         } else {
             dev.send(&frames.buf)?
@@ -165,7 +187,7 @@ pub(crate) fn stream(
             } else {
                 format!("{count} frames")
             };
-            let _ = state.send(format!("{w} × {h}    {rot}°    {detail}"));
+            let _ = state.send(format!("{w} × {h}    {rot}°{port}    {detail}"));
         }
         i = (i + 1) % count;
         let ms = if count == 1 {

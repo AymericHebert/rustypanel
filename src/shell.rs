@@ -170,7 +170,7 @@ unsafe fn window(hidden: bool) -> Result<HWND> {
         if hidden {
             OWNER
         } else {
-            w!("RustyPanel 0.2.0")
+            w!("RustyPanel 0.2.1")
         },
         if hidden {
             WS_POPUP
@@ -337,6 +337,12 @@ impl App {
         match action {
             Action::Pick(i) => self.import(Some(i), None),
             Action::Add => self.import(None, None),
+            Action::Reconnect(i) => {
+                self.config.panels[i].reconnect += 1;
+                self.workers[i]
+                    .tx
+                    .send(Some(self.config.panels[i].clone()))?;
+            }
             Action::Power(i) => {
                 let p = &mut self.config.panels[i];
                 p.enabled = !p.enabled;

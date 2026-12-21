@@ -28,3 +28,6 @@ fn main() {
 }
 #[cfg(windows)]
 mod sensors;
+
+#[cfg(windows)]
+mod recovery;
