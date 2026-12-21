@@ -358,6 +358,7 @@ fn switch_gif_and_png_on_txw818() {
     let mut d = Display::from(Profile::builtins().remove(0));
     let (tx, _rx) = std::sync::mpsc::channel();
     for i in 0..6 {
+        eprintln!("Switch {i}");
         d.file = Some(if i % 2 == 0 { gif.clone() } else { png.clone() });
         let mut sent = 0;
         crate::play::stream(&mut dev, &d, &tx, &mut |wait| {

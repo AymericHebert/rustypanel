@@ -628,9 +628,11 @@ fn close_and_reopen() {
             exit: false,
         };
         for _ in 0..3 {
+            eprintln!("Show window");
             app.handle(Event::Show).unwrap();
             let h = app.main;
             assert!(IsWindow(h) != 0 && app.view.hits.len() >= 10);
+            eprintln!("Close window");
             app.handle(Event::Close).unwrap();
             assert!(IsWindow(h) == 0 && IsWindow(owner) != 0);
         }

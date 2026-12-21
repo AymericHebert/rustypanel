@@ -64,6 +64,9 @@ impl Canvas {
         DeleteObject(brush);
     }
     unsafe fn text(&self, mut r: RECT, s: &str, px: i32, c: u32, center: bool) {
+        if s.is_empty() {
+            return;
+        }
         let font = CreateFontW(
             -px,
             0,
@@ -83,11 +86,11 @@ impl Canvas {
         let old = SelectObject(self.0, font);
         SetTextColor(self.0, color(c));
         SetBkMode(self.0, TRANSPARENT as _);
-        let mut str: Vec<u16> = s.encode_utf16().collect();
+        let mut str: Vec<u16> = s.encode_utf16().chain([0]).collect();
         DrawTextW(
             self.0,
             str.as_mut_ptr(),
-            str.len() as i32,
+            -1,
             &mut r,
             DT_SINGLELINE
                 | DT_VCENTER
@@ -158,6 +161,8 @@ impl View {
         status: &[String],
         icon: HICON,
     ) {
+        #[cfg(test)]
+        eprintln!("Paint window");
         let mut r = RECT::default();
         GetClientRect(hwnd, &mut r);
         let (width, height) = (r.right, r.bottom);
@@ -375,6 +380,8 @@ impl View {
                 5,
             );
         }
+        #[cfg(test)]
+        eprintln!("Blit window");
         BitBlt(out, 0, 0, width, height, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
         DeleteObject(bmp);

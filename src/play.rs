@@ -132,11 +132,11 @@ pub(crate) fn stream(
     })?;
     let count = frames.len();
     let mut i = 0;
-    let mut cpu = Cpu::default();
+    let mut monitor = (d.stats && lc).then(crate::sensors::Monitor::start);
     while !next(Duration::ZERO) {
         let now = Instant::now();
         let delay = frames.read(i)? as u64;
-        if d.stats && lc {
+        if let Some(cpu) = &mut monitor {
             let bytes = &frames.buf;
             let jpeg = if dev.modern {
                 ensure!(bytes.len() > 6, "Invalid header");
@@ -152,7 +152,7 @@ pub(crate) fn stream(
                 _ => img,
             }
             .into_rgb8();
-            cpu.draw(&mut visible, d);
+            label(&mut visible, cpu.text(), d.top, d.size);
             let (w, h) = visible.dimensions();
             let out = imaging::render(&visible.into(), w, h, rot, dev.limit, &mut 92)?;
             dev.send(&packet(&out, kind, dev.modern))?
@@ -213,38 +213,6 @@ fn latest_selection_and_shutdown() {
     tx.send(None).unwrap();
     assert_eq!(change(&rx, Duration::from_secs(5)), Some(None));
 }
-#[derive(Default)]
-struct Cpu {
-    last: Option<(u64, u64, Instant)>,
-    label: String,
-}
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
-}
-impl Cpu {
-    fn draw(&mut self, im: &mut image::RgbImage, d: &Display) {
-        if self
-            .last
-            .is_none_or(|(_, _, at)| at.elapsed().as_secs() >= 1)
-        {
-            let (mut a, mut b, mut c) = (0, 0, 0);
-            if unsafe { GetSystemTimes(&mut a, &mut b, &mut c) } != 0 {
-                if let Some((idle, total, _)) = self.last {
-                    let dt = (b + c).saturating_sub(total).max(1);
-                    self.label = format!("CPU {}%", 100 - 100 * a.saturating_sub(idle).min(dt) / dt)
-                } else {
-                    self.label = "CPU ...".into()
-                }
-                if let Some(s) = gpu() {
-                    self.label.push_str(&s)
-                }
-                self.last = Some((a, b + c, Instant::now()))
-            }
-        }
-        label(im, &self.label, d.top, d.size)
-    }
-}
 fn label(im: &mut image::RgbImage, text: &str, top: bool, size: u32) {
     let s = (im.height() * size / 8000)
         .max(1)
@@ -273,52 +241,5 @@ fn label(im: &mut image::RgbImage, text: &str, top: bool, size: u32) {
                 }
             }
         }
-    }
-}
-
-fn gpu() -> Option<String> {
-    use windows_sys::Win32::System::LibraryLoader::*;
-    type Init = unsafe extern "C" fn() -> i32;
-    type Get = unsafe extern "C" fn(u32, *mut usize) -> i32;
-    type Load = unsafe extern "C" fn(usize, *mut [u32; 2]) -> i32;
-    type Temp = unsafe extern "C" fn(usize, u32, *mut u32) -> i32;
-    static API: std::sync::OnceLock<Option<(usize, Load, Temp)>> = std::sync::OnceLock::new();
-    unsafe {
-        let (handle, load, temp) = (*API.get_or_init(|| {
-            let lib = LoadLibraryExW(
-                windows_sys::core::w!("nvml.dll"),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            if lib.is_null() {
-                return None;
-            }
-            let init: Init =
-                std::mem::transmute(GetProcAddress(lib, c"nvmlInit_v2".as_ptr().cast())?);
-            let get: Get = std::mem::transmute(GetProcAddress(
-                lib,
-                c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast(),
-            )?);
-            let load: Load = std::mem::transmute(GetProcAddress(
-                lib,
-                c"nvmlDeviceGetUtilizationRates".as_ptr().cast(),
-            )?);
-            let temp: Temp = std::mem::transmute(GetProcAddress(
-                lib,
-                c"nvmlDeviceGetTemperature".as_ptr().cast(),
-            )?);
-            let mut handle = 0;
-            (init() == 0 && get(0, &mut handle) == 0).then_some((handle, load, temp))
-        }))?;
-        let mut utilization = [0; 2];
-        let mut t = 0;
-        if load(handle, &mut utilization) != 0 {
-            return None;
-        }
-        let mut s = format!("  GPU {}%", utilization[0]);
-        if temp(handle, 0, &mut t) == 0 {
-            s.push_str(&format!(" {t}C"))
-        }
-        Some(s)
     }
 }

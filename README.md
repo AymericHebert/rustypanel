@@ -17,7 +17,7 @@ LOVINGCOOL uses USB serial VID 33C3, the device-reported dimensions and automati
 
 GIF and Thermalright ZT animations are prepared before playback. Up to 1,800 packets are cached per selection under %LOCALAPPDATA%\\RustyPanel\\frames. Exit before clearing that folder. Video needs ffmpeg.exe beside the app or on PATH and uses the first 90 seconds at 20 fps. HEIC and AVIF also require a compatible FFmpeg. No automatic software installation or vendor task changes.
 
-Optional LOVINGCOOL stats show CPU load and available NVIDIA NVML readings. Argus and LibreHardwareMonitor sensor integration, the welcome and vendor conflict banners and automatic video tool setup are absent from this build.
+Optional LOVINGCOOL stats query Argus in its standard install locations using its local read-only bridge, then try LibreHardwareMonitor on localhost port 8085. Windows CPU usage and NVIDIA NVML readings fill gaps. Custom Argus paths, the welcome and vendor conflict banners and automatic video tool setup are absent from this build.
 
 ## Compatible models
 

@@ -26,3 +26,5 @@ fn main() {
 fn main() {
     println!("RustyPanel requires Windows 10 or 11.");
 }
+#[cfg(windows)]
+mod sensors;
