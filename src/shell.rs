@@ -1,5 +1,11 @@
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::{media, play, portable::*, ui::*};
+use crate::{
+    media,
+    model::{Display, Profile},
+    play,
+    portable::*,
+    ui::*,
+};
 use anyhow::{Result, ensure};
 use std::{
     cell::RefCell,
@@ -86,7 +92,7 @@ enum Event {
     Paint,
     Tick,
     Wheel(i32),
-    Click(i32, i32),
+    Click(i32, i32, bool),
     Drop(Vec<PathBuf>, i32),
     RestoreIcon,
     Exit,
@@ -113,9 +119,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         WM_ENDSESSION if wp != 0 => enqueue(Event::Exit),
         WM_TIMER => enqueue(Event::Tick),
         WM_MOUSEWHEEL => enqueue(Event::Wheel((wp >> 16) as i16 as i32)),
-        WM_LBUTTONUP | WM_RBUTTONUP => {
-            enqueue(Event::Click(lp as i16 as i32, (lp >> 16) as i16 as i32))
-        }
+        WM_LBUTTONUP | WM_RBUTTONUP => enqueue(Event::Click(
+            lp as i16 as i32,
+            (lp >> 16) as i16 as i32,
+            msg == WM_RBUTTONUP,
+        )),
         WM_DROPFILES => {
             let drop = wp as HDROP;
             let mut pt = POINT::default();
@@ -170,7 +178,7 @@ unsafe fn window(hidden: bool) -> Result<HWND> {
         if hidden {
             OWNER
         } else {
-            w!("RustyPanel 0.2.1")
+            w!("RustyPanel 0.3.0")
         },
         if hidden {
             WS_POPUP
@@ -198,7 +206,7 @@ unsafe fn window(hidden: bool) -> Result<HWND> {
     Ok(hwnd)
 }
 enum Update {
-    Import(Result<Vec<PathBuf>>, Option<usize>),
+    Import(Result<Vec<PathBuf>>, Option<(u16, Option<u16>)>),
     Vendors(usize),
 }
 type Thumbs = Receiver<(PathBuf, image::RgbaImage)>;
@@ -262,6 +270,10 @@ impl App {
         });
     }
     fn import(&self, target: Option<usize>, files: Option<Vec<PathBuf>>) {
+        let target = target.map(|i| {
+            let p = &self.config.panels[i].profile;
+            (p.vid, p.pid)
+        });
         let dir = self.config.library();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -294,6 +306,12 @@ impl App {
         self.config.save()
     }
     fn assign(&mut self, i: usize, path: Option<PathBuf>) -> Result<()> {
+        if let Some(p) = &path {
+            self.config.recent.retain(|v| v != p);
+            self.config.recent.insert(0, p.clone());
+            self.config.recent.truncate(16);
+        }
+        self.config.panels[i].pattern = false;
         self.config.panels[i].file = path;
         self.apply(i)
     }
@@ -322,7 +340,8 @@ impl App {
         };
         ensure!(SHFileOperationW(&mut op) == 0, "Cannot remove wallpaper");
         if op.fAnyOperationsAborted == 0 && !path.exists() {
-            for i in 0..2 {
+            self.config.recent.retain(|p| p != path);
+            for i in 0..self.config.panels.len() {
                 if self.config.panels[i].file.as_deref() == Some(path) {
                     self.assign(i, None)?
                 }
@@ -331,10 +350,228 @@ impl App {
         }
         Ok(())
     }
+    fn change_model(&mut self, index: Option<usize>, profile: Option<Profile>) -> Result<()> {
+        let mut config = self.config.clone();
+        if let Some(i) = index {
+            ensure!(i >= 2 && i < config.panels.len(), "Built-in model");
+        }
+        if let Some(p) = profile {
+            p.validate()?;
+            ensure!(
+                !config
+                    .panels
+                    .iter()
+                    .enumerate()
+                    .any(|(i, d)| Some(i) != index
+                        && d.profile.vid == p.vid
+                        && d.profile.pid == p.pid),
+                "This USB ID already has a profile"
+            );
+            if let Some(i) = index {
+                config.panels[i].profile = p;
+                config.panels[i].pattern = false;
+            } else {
+                let mut d = Display::from(p);
+                d.argus_path = config.panels[0].argus_path.clone();
+                config.panels.push(d);
+            }
+        } else if let Some(i) = index {
+            config.panels.remove(i);
+        } else {
+            return Ok(());
+        }
+        Config::exclusions(&mut config.panels);
+        config.save()?;
+        let old = std::mem::replace(&mut self.config, config);
+        let removed = self.config.panels.len() < old.panels.len();
+        if removed {
+            let i = index.unwrap();
+            let worker = self.workers.remove(i);
+            let _ = worker.tx.send(None);
+            self.status.remove(i);
+            self.view.target = self.view.target.and_then(|target| {
+                if target == i {
+                    None
+                } else {
+                    Some(target - usize::from(target > i))
+                }
+            });
+        }
+        for (i, d) in self.config.panels.iter().enumerate() {
+            if i == self.workers.len() {
+                self.workers.push(play::start(d.clone()));
+                self.status.push("Connecting…".into());
+            } else {
+                let previous = if removed && i >= index.unwrap() {
+                    i + 1
+                } else {
+                    i
+                };
+                if old.panels[previous] != *d {
+                    let _ = self.workers[i].tx.send(Some(d.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
     unsafe fn action(&mut self, action: Action) -> Result<()> {
         let h = self.main;
         let item = |s| (s, false, false);
         match action {
+            Action::Page(page) => {
+                self.view.page = page;
+                self.view.scroll = 0;
+                if page == 3 {
+                    self.view.startup = startup(false)?;
+                }
+            }
+            Action::Target => {
+                let mut options = vec![("Choose on click", self.view.target.is_none(), false)];
+                options.extend(
+                    self.config.panels.iter().enumerate().map(|(i, d)| {
+                        (d.profile.name.as_str(), self.view.target == Some(i), false)
+                    }),
+                );
+                let id = popup(h, &options);
+                if id > 0 {
+                    self.view.target = id.checked_sub(2);
+                }
+            }
+            Action::Pause => {
+                play::PAUSED.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Action::Theme => {
+                let names = ["System", "Light", "Dark"];
+                let current = self
+                    .config
+                    .values
+                    .get("theme")
+                    .map(String::as_str)
+                    .unwrap_or("Dark");
+                let menu: Vec<_> = names.iter().map(|n| (*n, *n == current, false)).collect();
+                let id = popup(h, &menu);
+                if id > 0 {
+                    self.config
+                        .values
+                        .insert("theme".into(), names[id - 1].into());
+                    self.config.save()?;
+                }
+            }
+            Action::Tray => {
+                let v = self
+                    .config
+                    .values
+                    .entry("close_to_tray".into())
+                    .or_insert("1".into());
+                *v = if v == "0" { "1" } else { "0" }.into();
+                self.config.save()?;
+            }
+            Action::Startup => {
+                startup(true)?;
+                self.view.startup = startup(false)?;
+            }
+            Action::Layout(i) => {
+                let d = &mut self.config.panels[i];
+                let sizes = [25, 35, 50, 65, 75, 85, 100];
+                let labels: Vec<_> = sizes.iter().map(|n| format!("{n}%")).collect();
+                let mut items = vec![
+                    ("Fill", !d.contain, false),
+                    ("Contain", d.contain, false),
+                    item(""),
+                ];
+                items.extend(
+                    labels
+                        .iter()
+                        .zip(sizes)
+                        .map(|(s, v)| (s.as_str(), v == d.scale, false)),
+                );
+                match popup(h, &items) {
+                    1 => d.contain = false,
+                    2 => d.contain = true,
+                    n if n >= 4 => d.scale = sizes[n - 4],
+                    _ => return Ok(()),
+                };
+                self.apply(i)?;
+            }
+            Action::NewModel => {
+                let mut draft = Profile::builtins().remove(0);
+                draft.name = "New LCD".into();
+                draft.width = 480;
+                draft.height = 480;
+                if let Some(p) = crate::profile_editor::edit(h, draft)? {
+                    self.change_model(None, Some(p))?;
+                    self.view.page = 2;
+                }
+            }
+            Action::ImportModel => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("LCD profile", &["json"])
+                    .pick_file()
+                {
+                    let p = serde_json::from_slice(&std::fs::read(path)?)?;
+                    if let Some(p) = crate::profile_editor::edit(h, p)? {
+                        self.change_model(None, Some(p))?;
+                    }
+                }
+            }
+            Action::Model(i) => {
+                let d = &self.config.panels[i];
+                let menu = [
+                    ("Edit model", false, i < 2),
+                    item("Duplicate"),
+                    item("Export JSON"),
+                    ("Remove model", false, i < 2),
+                    item(""),
+                    (
+                        if d.pattern {
+                            "Stop test pattern"
+                        } else {
+                            "Show test pattern"
+                        },
+                        false,
+                        !d.enabled,
+                    ),
+                ];
+                match popup(h, &menu) {
+                    n @ 1..=2 => {
+                        let mut p = d.profile.clone();
+                        if n == 2 {
+                            p.name.push_str(" copy");
+                            p.pid = None;
+                        }
+                        if let Some(p) = crate::profile_editor::edit(h, p)? {
+                            self.change_model((n == 1).then_some(i), Some(p))?;
+                        }
+                    }
+                    3 => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("JSON", &["json"])
+                            .set_file_name("profile.json")
+                            .save_file()
+                        {
+                            std::fs::write(path, serde_json::to_vec_pretty(&d.profile)?)?;
+                        }
+                    }
+                    4 => {
+                        if MessageBoxW(
+                            h,
+                            wide(&format!("Remove {} from RustyPanel?", d.profile.name)).as_ptr(),
+                            w!("Remove LCD model"),
+                            MB_OKCANCEL,
+                        ) == IDOK
+                        {
+                            self.change_model(Some(i), None)?;
+                        }
+                    }
+                    6 => {
+                        self.config.panels[i].pattern = !self.config.panels[i].pattern;
+                        self.workers[i]
+                            .tx
+                            .send(Some(self.config.panels[i].clone()))?;
+                    }
+                    _ => (),
+                }
+            }
             Action::Pick(i) => self.import(Some(i), None),
             Action::Add => self.import(None, None),
             Action::Reconnect(i) => {
@@ -363,8 +600,8 @@ impl App {
                     self.apply(i)?
                 }
             }
-            Action::Stats => {
-                let p = &mut self.config.panels[0];
+            Action::Stats(i) => {
+                let p = &mut self.config.panels[i];
                 match popup(
                     h,
                     &[
@@ -385,7 +622,7 @@ impl App {
                     n @ 6..=9 => p.size = [60, 80, 100, 130][n - 6],
                     _ => return Ok(()),
                 }
-                self.apply(0)?
+                self.apply(i)?
             }
             Action::Folder => {
                 std::process::Command::new("explorer.exe")
@@ -401,31 +638,38 @@ impl App {
                     let _ = tx.send(Update::Vendors(library(&dir).len().saturating_sub(n)));
                 });
             }
-            Action::Tile(p) => match popup(
-                h,
-                &[
-                    item("Show on LOVINGCOOL"),
-                    item("Show on Thermalright"),
-                    item("Show on both screens"),
+            Action::Tile(p) => {
+                let names: Vec<_> = self
+                    .config
+                    .panels
+                    .iter()
+                    .map(|d| format!("Show on {}", d.profile.name))
+                    .collect();
+                let n = names.len();
+                let mut menu: Vec<_> = names.iter().map(|s| (s.as_str(), false, false)).collect();
+                menu.extend([
+                    item("Show on all screens"),
                     item(""),
                     item("Show in folder"),
                     item("Remove from library"),
-                ],
-            ) {
-                n @ 1..=2 => self.assign(n - 1, Some(p))?,
-                3 => {
-                    self.assign(0, Some(p.clone()))?;
-                    self.assign(1, Some(p))?
+                ]);
+                match popup(h, &menu) {
+                    id if (1..=n).contains(&id) => self.assign(id - 1, Some(p))?,
+                    id if id == n + 1 => {
+                        for i in 0..n {
+                            self.assign(i, Some(p.clone()))?;
+                        }
+                    }
+                    id if id == n + 3 => {
+                        std::process::Command::new("explorer.exe")
+                            .arg("/select,")
+                            .arg(p)
+                            .spawn()?;
+                    }
+                    id if id == n + 4 => self.remove(&p)?,
+                    _ => (),
                 }
-                5 => {
-                    std::process::Command::new("explorer.exe")
-                        .arg("/select,")
-                        .arg(p)
-                        .spawn()?;
-                }
-                6 => self.remove(&p)?,
-                _ => (),
-            },
+            }
         }
         Ok(())
     }
@@ -447,29 +691,40 @@ impl App {
                 SetForegroundWindow(self.main);
             }
             Event::Menu => {
-                let a = format!("LOVINGCOOL   {}", self.status[0]);
-                let b = format!("Thermalright   {}", self.status[1]);
-                match popup(
-                    self.owner,
-                    &[
-                        ("Open RustyPanel", false, false),
-                        ("", false, false),
-                        (&a, false, true),
-                        (&b, false, true),
-                        ("", false, false),
-                        ("Start with Windows", startup(false).unwrap_or(false), false),
-                        ("Exit", false, false),
-                    ],
-                ) {
+                let names: Vec<_> = self
+                    .config
+                    .panels
+                    .iter()
+                    .zip(&self.status)
+                    .map(|(d, s)| format!("{}   {s}", d.profile.name))
+                    .collect();
+                let n = names.len();
+                let mut menu = vec![("Open RustyPanel", false, false), ("", false, false)];
+                menu.extend(names.iter().map(|s| (s.as_str(), false, true)));
+                menu.extend([
+                    ("", false, false),
+                    ("Start with Windows", startup(false).unwrap_or(false), false),
+                    ("Exit", false, false),
+                ]);
+                match popup(self.owner, &menu) {
                     1 => enqueue(Event::Show),
-                    6 => {
+                    v if v == n + 4 => {
                         startup(true)?;
+                        self.view.startup = startup(false)?;
                     }
-                    7 => self.exit = true,
+                    v if v == n + 5 => self.exit = true,
                     _ => (),
                 }
             }
             Event::Close => {
+                if self
+                    .config
+                    .values
+                    .get("close_to_tray")
+                    .is_some_and(|s| s == "0")
+                {
+                    self.exit = true;
+                }
                 if !self.main.is_null() {
                     DestroyWindow(self.main);
                     self.main = null_mut();
@@ -481,9 +736,16 @@ impl App {
             Event::RestoreIcon => {
                 self.tray(NIM_ADD);
             }
-            Event::Click(x, y) => {
+            Event::Click(x, y, context) => {
                 if let Some(a) = self.view.hit(x, y) {
-                    self.action(a)?
+                    if !context
+                        && self.view.page == 1
+                        && let (Action::Tile(path), Some(i)) = (&a, self.view.target)
+                    {
+                        self.assign(i, Some(path.clone()))?;
+                    } else {
+                        self.action(a)?
+                    }
                 }
             }
             Event::Wheel(n) => self.view.scroll = (self.view.scroll - n).clamp(0, self.view.max),
@@ -519,6 +781,12 @@ impl App {
                     dirty = true;
                     match update {
                         Update::Import(r, target) => {
+                            let target = target.and_then(|id| {
+                                self.config
+                                    .panels
+                                    .iter()
+                                    .position(|d| (d.profile.vid, d.profile.pid) == id)
+                            });
                             if let (Some(i), Some(path)) = (target, r?.into_iter().next()) {
                                 self.assign(i, Some(path))?
                             }
@@ -572,8 +840,8 @@ pub fn run() -> Result<()> {
             icon,
             view: View::default(),
             workers: config.panels.iter().cloned().map(play::start).collect(),
+            status: vec!["Connecting…".into(); config.panels.len()],
             config,
-            status: vec!["Connecting…".into(); 2],
             thumbs: None,
             tx,
             rx,

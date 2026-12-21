@@ -36,13 +36,16 @@ pub struct Recovery {
     pub manual: bool,
 }
 impl Recovery {
-    pub fn new() -> Self {
+    pub fn new(profile: &crate::model::Profile) -> Self {
         let root = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("RustyPanel");
         let _ = fs::create_dir_all(&root);
-        let file = root.join("active-serial-device");
+        let file = root.join(match profile.pid {
+            None => "active-serial-device".into(),
+            Some(pid) => format!("active-serial-{:04x}-{pid:04x}", profile.vid),
+        });
         Self {
             previous: fs::read_to_string(&file).ok(),
             file,

@@ -168,7 +168,7 @@ pub fn render_stats(
                 null_mut(),
             ))?;
             if let Some((sample, size, top)) = stats {
-                draw_stats(g, w, h, sample, size, top)?;
+                paint_overlay(g, w, h, sample, size, top)?;
             }
             Ok(())
         })();
@@ -198,6 +198,61 @@ fn gdiplus_roundtrip() {
     assert_eq!((out.width(), out.height()), (320, 480));
 }
 
+#[derive(PartialEq)]
+struct OverlayKey {
+    width: i32,
+    height: i32,
+    size: u32,
+    top: bool,
+    readings: [Option<i32>; 4],
+}
+fn paint_overlay(
+    g: *mut GpGraphics,
+    w: i32,
+    h: i32,
+    s: &crate::sensors::Sample,
+    size: u32,
+    top: bool,
+) -> Result<()> {
+    thread_local! {static OVERLAY:std::cell::RefCell<Option<(OverlayKey,Bitmap)>>=const{std::cell::RefCell::new(None)};}
+    let key = OverlayKey {
+        width: w,
+        height: h,
+        size,
+        top,
+        readings: [s.cpu, s.cpu_temp, s.gpu, s.gpu_temp].map(|v| v.map(|n| n.round() as i32)),
+    };
+    OVERLAY.with(|entry| unsafe {
+        let mut entry = entry.borrow_mut();
+        if entry.as_ref().is_none_or(|(old, _)| *old != key) {
+            let mut bitmap = null_mut();
+            check(GdipCreateBitmapFromScan0(
+                w,
+                h,
+                0,
+                0x26200a,
+                null_mut(),
+                &mut bitmap,
+            ))?;
+            let bitmap = Bitmap(bitmap);
+            let mut graphics = null_mut();
+            check(GdipGetImageGraphicsContext(bitmap.0.cast(), &mut graphics))?;
+            let result = check(GdipGraphicsClear(graphics, 0))
+                .and_then(|_| draw_stats(graphics, w, h, s, size, top));
+            GdipDeleteGraphics(graphics);
+            result?;
+            *entry = Some((key, bitmap));
+        }
+        check(GdipDrawImageRectI(
+            g,
+            entry.as_ref().unwrap().1.0.cast(),
+            0,
+            0,
+            w,
+            h,
+        ))
+    })
+}
 fn draw_stats(
     g: *mut GpGraphics,
     w: i32,

@@ -229,7 +229,7 @@ impl Device {
                 modern: false,
             });
         }
-        let port=serialport::available_ports()?.into_iter().find(|d|matches!(&d.port_type,SerialPortType::UsbPort(u) if u.vid==p.vid && p.pid.is_none_or(|id|id==u.pid) && display.port.as_ref().is_none_or(|port|port.eq_ignore_ascii_case(&d.port_name)))).context("Disconnected")?;
+        let port=serialport::available_ports()?.into_iter().find(|d|matches!(&d.port_type,SerialPortType::UsbPort(u) if u.vid==p.vid && !display.exclude.contains(&(u.vid,u.pid)) && p.pid.is_none_or(|id|id==u.pid) && display.port.as_ref().is_none_or(|port|port.eq_ignore_ascii_case(&d.port_name)))).context("Disconnected")?;
         let SerialPortType::UsbPort(info) = port.port_type else {
             bail!("Invalid USB port")
         };

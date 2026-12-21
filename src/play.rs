@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub struct Worker {
     pub tx: Sender<Option<Display>>,
     pub states: Receiver<String>,
@@ -18,7 +19,7 @@ pub fn start(mut d: Display) -> Worker {
     let (tx, rx) = channel();
     let (state, states) = channel();
     let thread = thread::spawn(move || {
-        let mut recovery = crate::recovery::Recovery::new();
+        let mut recovery = crate::recovery::Recovery::new(&d.profile);
         let mut dev = None;
         loop {
             let mut pending = None;
@@ -48,6 +49,17 @@ pub fn start(mut d: Display) -> Worker {
             };
             match pending.or_else(|| change(&rx, wait)) {
                 Some(Some(new)) => {
+                    if d.exclude != new.exclude
+                        || d.profile.vid != new.profile.vid
+                        || d.profile.pid != new.profile.pid
+                        || d.profile.protocol != new.profile.protocol
+                    {
+                        drop(dev.take());
+                        if d.profile.vid != new.profile.vid || d.profile.pid != new.profile.pid {
+                            recovery.clean();
+                            recovery = crate::recovery::Recovery::new(&new.profile);
+                        }
+                    }
                     if d.reconnect != new.reconnect {
                         drop(dev.take());
                         recovery.manual = true;
@@ -99,7 +111,12 @@ pub(crate) fn stream(
         &d.file,
     )
         .hash(&mut key);
-    if let Some(path) = &d.file {
+    if d.contain || d.scale != 100 || d.pattern {
+        (d.contain, d.scale, d.pattern).hash(&mut key);
+    }
+    if let Some(path) = &d.file
+        && !d.pattern
+    {
         let m = path.metadata()?;
         (m.len(), m.modified()?).hash(&mut key);
     }
@@ -108,8 +125,22 @@ pub(crate) fn stream(
         .unwrap_or_else(std::env::temp_dir);
     let path = root.join(format!("RustyPanel/frames/{:016x}.lcw", key.finish()));
     let mut frames = cache::prepare(&path, |put| {
-        let src: media::Frames = if let Some(p) = &d.file {
-            media::frames(p, w, h)?
+        let src: media::Frames = if d.pattern {
+            let colors = [
+                [255, 255, 255],
+                [255, 255, 0],
+                [0, 255, 255],
+                [0, 255, 0],
+                [255, 0, 255],
+                [255, 0, 0],
+                [0, 0, 255],
+                [0, 0, 0],
+            ];
+            let im =
+                image::RgbImage::from_fn(w, h, |x, _| image::Rgb(colors[(x * 8 / w) as usize]));
+            Box::new(std::iter::once(Ok((im.into(), 0))))
+        } else if let Some(p) = &d.file {
+            media::frames_fit(p, w, h, d.contain)?
         } else {
             let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([21, 25, 35]));
             label(&mut img, "RustyPanel", true, 120);
@@ -131,7 +162,27 @@ pub(crate) fn stream(
                 }
             };
             let limit = if !lc && anim { 300000 } else { dev.limit };
-            let jpeg = imaging::render(&img, scale(w), scale(h), rot, limit, &mut quality)?;
+            let (w, h) = (scale(w), scale(h));
+            let img = if (d.contain || d.scale != 100) && !d.pattern {
+                let (tw, th) = ((w * d.scale / 100).max(1), (h * d.scale / 100).max(1));
+                let filter = image::imageops::FilterType::Lanczos3;
+                let resized = if d.contain {
+                    img.resize(tw, th, filter)
+                } else {
+                    img.resize_to_fill(tw, th, filter)
+                };
+                let mut canvas = image::DynamicImage::new_rgb8(w, h);
+                image::imageops::overlay(
+                    &mut canvas,
+                    &resized,
+                    ((w - resized.width()) / 2) as i64,
+                    ((h - resized.height()) / 2) as i64,
+                );
+                canvas
+            } else {
+                img
+            };
+            let jpeg = imaging::render(&img, w, h, rot, limit, &mut quality)?;
             put(delay, &packet(&jpeg, kind, dev.modern))?;
             count += 1;
             if count % 10 == 0 {
@@ -189,8 +240,13 @@ pub(crate) fn stream(
             };
             let _ = state.send(format!("{w} × {h}    {rot}°{port}    {detail}"));
         }
-        i = (i + 1) % count;
-        let ms = if count == 1 {
+        let paused = PAUSED.load(std::sync::atomic::Ordering::Relaxed);
+        if !paused {
+            i = (i + 1) % count;
+        }
+        let ms = if paused {
+            1000
+        } else if count == 1 {
             d.interval
         } else {
             delay.max(floor).max(15)

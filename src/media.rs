@@ -28,6 +28,9 @@ fn number(r: &mut impl Read) -> Result<u32> {
 }
 pub type Frames = Box<dyn Iterator<Item = Result<(Img, u32)>>>;
 pub fn frames(path: &Path, w: u32, h: u32) -> Result<Frames> {
+    frames_fit(path, w, h, false)
+}
+pub fn frames_fit(path: &Path, w: u32, h: u32, contain: bool) -> Result<Frames> {
     let ext = path
         .extension()
         .unwrap_or_default()
@@ -92,9 +95,13 @@ pub fn frames(path: &Path, w: u32, h: u32) -> Result<Frames> {
                     "-t",
                     "90",
                     "-vf",
-                    &format!(
-                        "fps=20,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
-                    ),
+                    &if contain {
+                        format!("fps=20,scale={w}:{h}:force_original_aspect_ratio=decrease")
+                    } else {
+                        format!(
+                            "fps=20,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+                        )
+                    },
                     "-f",
                     "image2pipe",
                     "-vcodec",

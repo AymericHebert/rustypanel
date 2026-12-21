@@ -7,11 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const NAMES: [&str; 2] = ["LOVINGCOOL", "Thermalright"];
 pub const KEYS: [&str; 2] = ["lovingcool", "thermalright"];
+#[derive(Clone)]
 pub struct Config {
     pub base: PathBuf,
     pub panels: Vec<Display>,
+    pub recent: Vec<PathBuf>,
     pub values: BTreeMap<String, String>,
 }
 impl Config {
@@ -35,8 +36,18 @@ impl Config {
             }
         }
         let mut panels = vec![];
-        for (i, p) in Profile::builtins().into_iter().enumerate() {
-            let key = KEYS[i];
+        let custom: Vec<Profile> = values
+            .get("models")
+            .map(|s| serde_json::from_str(s))
+            .transpose()?
+            .unwrap_or_default();
+        let mut profiles = Profile::builtins();
+        for profile in custom {
+            profile.validate()?;
+            profiles.push(profile);
+        }
+        for (i, p) in profiles.into_iter().enumerate() {
+            let key = panel_key(i, &p);
             let get = |k: &str| {
                 values
                     .get(&format!("{key}.{k}"))
@@ -44,7 +55,7 @@ impl Config {
                     .unwrap_or("")
             };
             let profile_file = base.join(format!("{key}.json"));
-            let mut d = Display::from(if profile_file.exists() {
+            let mut d = Display::from(if i < 2 && profile_file.exists() {
                 let custom: Profile = serde_json::from_slice(&fs::read(profile_file)?)?;
                 custom.validate()?;
                 ensure!(
@@ -69,7 +80,9 @@ impl Config {
                     .ok()
                     .filter(|n| matches!(n, 0 | 90 | 180 | 270));
             }
-            d.stats = i == 0 && get("stats") == "1";
+            d.scale = get("scale").parse::<u32>().unwrap_or(100).clamp(25, 100);
+            d.contain = get("fit") == "contain";
+            d.stats = d.profile.protocol == Protocol::LovingCool && get("stats") == "1";
             d.top = get("stats_position").eq_ignore_ascii_case("top");
             d.size = get("stats_size")
                 .parse::<u32>()
@@ -93,16 +106,60 @@ impl Config {
             }
             panels.push(d)
         }
+        let recent: Vec<PathBuf> = values
+            .get("recent")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let recent = recent
+            .into_iter()
+            .map(|p| base.join(p))
+            .filter(|p| p.is_file())
+            .collect();
+        Self::exclusions(&mut panels);
         Ok(Self {
+            recent,
             base,
             panels,
             values,
         })
     }
+    pub fn exclusions(panels: &mut [Display]) {
+        let ids: Vec<_> = panels
+            .iter()
+            .filter_map(|d| Some((d.profile.vid, d.profile.pid?)))
+            .collect();
+        for panel in panels {
+            if panel.profile.pid.is_none() {
+                panel.exclude = ids.clone()
+            }
+        }
+    }
     pub fn save(&mut self) -> Result<()> {
+        self.values.insert(
+            "models".into(),
+            serde_json::to_string(
+                &self
+                    .panels
+                    .iter()
+                    .skip(2)
+                    .map(|d| &d.profile)
+                    .collect::<Vec<_>>(),
+            )?,
+        );
+        self.values.insert(
+            "recent".into(),
+            serde_json::to_string(
+                &self
+                    .recent
+                    .iter()
+                    .map(|p| p.strip_prefix(&self.base).unwrap_or(p))
+                    .collect::<Vec<_>>(),
+            )?,
+        );
         for (i, d) in self.panels.iter().enumerate() {
             let mut set = |k: &str, v: String| {
-                self.values.insert(format!("{}.{}", KEYS[i], k), v);
+                self.values
+                    .insert(format!("{}.{}", panel_key(i, &d.profile), k), v);
             };
             set(
                 "image",
@@ -124,7 +181,9 @@ impl Config {
                     .map(|x| x.to_string())
                     .unwrap_or("-1".into()),
             );
-            if i == 0 {
+            set("scale", d.scale.to_string());
+            set("fit", if d.contain { "contain" } else { "fill" }.into());
+            if d.profile.protocol == Protocol::LovingCool {
                 set("stats", (d.stats as u8).to_string());
                 set(
                     "stats_position",
@@ -307,4 +366,33 @@ fn portable_import() {
     let c = Config::read(b.into()).unwrap();
     assert!(c.panels[0].file.as_ref().unwrap().is_file());
     assert!(c.panels[0].stats);
+}
+
+fn panel_key(i: usize, p: &Profile) -> String {
+    KEYS.get(i)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("usb_{:04x}_{:04x}", p.vid, p.pid.unwrap_or(0)))
+}
+
+#[test]
+fn extra_model_survives_restart_and_removal_of_neighbor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::read(dir.path().into()).unwrap();
+    for id in [42, 43] {
+        let mut d = cfg.panels[0].clone();
+        d.profile.pid = Some(id);
+        d.profile.name = format!("LCD {id}");
+        d.scale = id as u32;
+        d.contain = true;
+        cfg.panels.push(d);
+    }
+    cfg.save().unwrap();
+    let mut cfg = Config::read(dir.path().into()).unwrap();
+    assert_eq!(cfg.panels[0].exclude.len(), 3);
+    cfg.panels.remove(2);
+    cfg.save().unwrap();
+    let cfg = Config::read(dir.path().into()).unwrap();
+    assert_eq!(cfg.panels[2].scale, 43);
+    assert!(cfg.panels[2].contain);
+    assert!(!cfg.panels[0].contain);
 }

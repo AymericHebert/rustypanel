@@ -30,4 +30,6 @@ fn main() {
 mod sensors;
 
 #[cfg(windows)]
+mod profile_editor;
+#[cfg(windows)]
 mod recovery;

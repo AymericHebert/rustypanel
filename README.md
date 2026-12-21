@@ -1,4 +1,4 @@
-# RustyPanel 0.2.1
+# RustyPanel 0.3.0
 
 <img src="assets/layers.svg" alt="Layers" width="88">
 
@@ -10,6 +10,14 @@ A Windows 10/11 x64 Rust port of LcdWall. This test build brings back the two di
 2. Extract to a writable folder. To reuse LcdWall selections, copy LcdWall.ini and its Wallpapers folder alongside rustypanel.exe before first launch. Keep the original folder as a backup. RustyPanel reads LcdWall.ini if RustyPanel.ini is absent and saves its own INI. Old RustyPanel 0.1 JSON settings are separate.
 3. Run rustypanel.exe. Choose a file or drop an image on a card. Add files copies media into Wallpapers. Click a thumbnail to show it on one or both screens. Removing a wallpaper requests recycling the local library file.
 4. Close the window to release the previews and keep playback running. Click the tray icon or launch the executable again to reopen. Right-click for status, Start with Windows and Exit. Startup is opt-in. Disable it before moving the folder.
+
+## Workspace
+
+Use Displays for wallpaper, rotation, fit, size, power and sensor controls. Pause playback in the sidebar to hold the current animation frame. Recent wallpapers are saved in the portable settings.
+
+Library can prompt for the destination on each click or apply directly to a selected display. Right-click a tile for the full menu. LCD models supports adding a compatible model by USB IDs, importing and exporting JSON, duplicating profiles and testing a screen with color bars. Save the profile and choose Manage → Show test pattern. Choose Stop test pattern to return to its wallpaper. Exact USB profiles take priority over the built-in LOVINGCOOL wildcard.
+
+Settings includes System, Light and Dark appearance, close to tray and startup. Existing installations retain their playback settings and default to the dark theme. The LCD stats overlay reuses its rendered graphics while the displayed values stay the same.
 
 ## Playback
 
