@@ -205,6 +205,7 @@ enum Link {
 pub struct Device {
     link: Link,
     pub angle: u16,
+    pub size: (u32, u32),
     pub limit: usize,
     pub modern: bool,
 }
@@ -230,6 +231,7 @@ impl Device {
             );
             return Ok(Self {
                 link: Link::Usb(b),
+                size: (w, h),
                 angle: if w == 1920 && h == 462 && r[22] == 4 {
                     180
                 } else {
@@ -272,19 +274,11 @@ impl Device {
                 }
             }
         };
-        let field = |k: &str| info[k].to_string().trim_matches('"').to_owned();
-        let v = field("version").parse::<f32>().unwrap_or_default();
-        let angle = match field("angle").parse::<u16>() {
-            Ok(a @ (90 | 270)) => a,
-            _ => 0,
-        };
-        let w = field("width").parse::<u32>()?;
-        let h = field("height").parse::<u32>()?;
-        ensure!(
-            (p.width, p.height) == (w, h) || (p.width, p.height) == (h, w),
-            "Device reports {w} × {h}. Add an LCD profile"
-        );
-        let model = field("model");
+        let info = crate::lovingcool::Info::parse(&info)?;
+        let (w, h) = info.size(p)?;
+        let v = info.version;
+        let angle = info.angle;
+        let model = info.model;
         let kb = if model.contains("10.26") {
             350
         } else if w.max(h) >= 1024 || model.contains("6.67") {
@@ -300,6 +294,7 @@ impl Device {
         s.write_all(&command(17))?;
         Ok(Self {
             link: Link::Serial(s, v, Instant::now()),
+            size: (w, h),
             angle,
             limit: kb * 1024,
             modern: v > 2.8,

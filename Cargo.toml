@@ -1,6 +1,6 @@
 [package]
 name = "rustypanel"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -16,6 +16,8 @@ font8x8 = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 serialport = "4.7"
+raw-window-handle = "0.6"
+windows-sys = {version="0.61",features=["Win32_Foundation","Win32_UI_WindowsAndMessaging"]}
 tray-icon = "0.20"
 rfd = "0.15"
 winreg = "0.55"

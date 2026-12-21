@@ -12,6 +12,7 @@ pub struct Job {
     pub test: bool,
     pub excluded: Vec<(u16, u16)>,
     pub status: Status,
+    pub resolution: Arc<Mutex<Option<(u32, u32)>>>,
 }
 impl Job {
     fn set(&self, msg: &str) {
@@ -64,12 +65,14 @@ impl Job {
             return Ok(());
         }
         let mut dev = Device::open(p, &self.excluded)?;
+        let (width, height) = dev.size;
+        *self.resolution.lock().unwrap() = Some(dev.size);
         let angle = p.rotation.unwrap_or(dev.angle);
         let mut clock = Cpu::default();
         let mut source: Frames = if self.test {
-            Box::new(std::iter::once(Ok((pattern(p.width, p.height), 0))))
+            Box::new(std::iter::once(Ok((pattern(width, height), 0))))
         } else if let Some(file) = &d.file {
-            frames(file, p.width, p.height)?
+            frames(file, width, height)?
         } else {
             self.set("Connected · choose wallpaper");
             return Ok(());
@@ -92,13 +95,13 @@ impl Job {
                     wait = delay;
                     let scale = if delay > 0
                         && p.protocol == Protocol::LovingCool
-                        && p.width.max(p.height) >= 1024
+                        && width.max(height) >= 1024
                     {
                         2
                     } else {
                         1
                     };
-                    let (w, h) = canvas(p.width, p.height, dev.angle, angle);
+                    let (w, h) = canvas(width, height, dev.angle, angle);
                     let rgb = fit(&im, w / scale, h / scale, &d.fit);
                     let limit = if delay > 0 {
                         dev.limit.min(300000)
@@ -154,11 +157,7 @@ impl Job {
             } else {
                 "Playing"
             });
-            let min = if p.width.max(p.height) < 1024 {
-                100
-            } else {
-                20
-            };
+            let min = if width.max(height) < 1024 { 100 } else { 20 };
             duration = duration.saturating_add(if wait == 0 { 1000 } else { wait.max(min) });
             while duration > 0 {
                 let ms = duration.min(1000);

@@ -2957,19 +2957,21 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustypanel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
  "eframe",
  "font8x8",
  "image",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
  "serialport",
  "tempfile",
  "tray-icon",
+ "windows-sys 0.61.2",
  "winreg",
  "winresource",
 ]

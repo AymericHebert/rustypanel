@@ -2,6 +2,7 @@
 #![cfg_attr(not(windows), allow(dead_code, unused_variables, unused_mut))]
 #[cfg(windows)]
 mod device;
+mod lovingcool;
 mod media;
 mod model;
 #[cfg(windows)]
@@ -30,7 +31,7 @@ fn main() -> eframe::Result<()> {
             viewport,
             ..Default::default()
         },
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
 }
 struct Worker {
@@ -38,11 +39,13 @@ struct Worker {
     excluded: Vec<(u16, u16)>,
     _stop: mpsc::Sender<()>,
     status: Arc<Mutex<String>>,
+    resolution: Arc<Mutex<Option<(u32, u32)>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 impl Worker {
     fn start(display: Display, test: bool, excluded: Vec<(u16, u16)>) -> Self {
         let (tx, rx) = mpsc::channel::<()>();
+        let resolution = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(
             if display.enabled {
                 "Checking LCD…"
@@ -62,6 +65,7 @@ impl Worker {
                 test,
                 excluded: excluded.clone(),
                 status: status.clone(),
+                resolution: resolution.clone(),
             };
             handle = Some(std::thread::spawn(move || job.run(rx)));
         }
@@ -72,6 +76,7 @@ impl Worker {
         Self {
             display,
             excluded,
+            resolution,
             _stop: tx,
             status,
             handle,
@@ -207,7 +212,8 @@ fn show_img(ui: &mut Ui, t: Option<&TextureHandle>, size: Vec2, mode: &Fit) -> R
     res
 }
 impl App {
-    fn new(ctx: &Context) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
         let path = directories::ProjectDirs::from("", "", "RustyPanel")
             .unwrap()
             .config_dir()
@@ -243,7 +249,7 @@ impl App {
             }
         });
         #[cfg(windows)]
-        let tray = shell::tray(ctx).map_err(|e| msg = e.to_string()).ok();
+        let tray = shell::tray(cc).map_err(|e| msg = e.to_string()).ok();
         let mut a = Self {
             cfg,
             path,
@@ -371,6 +377,8 @@ impl App {
         for i in 0..self.cfg.panels.len() {
             let mut d = self.cfg.panels[i].clone();
             let s = self.workers[i].text();
+            let detected = *self.workers[i].resolution.lock().unwrap();
+            let (width, height) = detected.unwrap_or((d.profile.width, d.profile.height));
             let t = d.file.as_ref().and_then(|p| self.thumb(p));
             let mut pick = false;
             let response = ui
@@ -389,7 +397,11 @@ impl App {
                                 },
                             );
                             ui.label(RichText::new(&d.profile.name).size(18.).strong());
-                            ui.weak(format!("  {} × {}", d.profile.width, d.profile.height));
+                            ui.weak(if detected.is_none() && d.profile.pid.is_none() {
+                                "  Auto".into()
+                            } else {
+                                format!("  {width} × {height}")
+                            });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 toggle(ui, &mut d.enabled);
                                 ui.add(Label::new(&s).truncate()).on_hover_text(&s);
@@ -400,7 +412,7 @@ impl App {
                         ui.add_space(5.);
                         ui.horizontal(|ui| {
                             let w = ui.available_width() - 228.;
-                            let ar = d.profile.width as f32 / d.profile.height as f32;
+                            let ar = width as f32 / height as f32;
                             let size = vec2(w.min(190. * ar), (w / ar).min(190.));
                             ui.allocate_ui_with_layout(
                                 vec2(w, size.y.max(128.)),
@@ -563,12 +575,15 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.strong(&p.name);
                     ui.label(format!(
-                        "{:?}   ·   {:04X}:{}   ·   {} × {}",
+                        "{:?}   ·   {:04X}:{}   ·   {}",
                         p.protocol,
                         p.vid,
                         p.pid.map_or("auto".into(), |v| format!("{v:04X}")),
-                        p.width,
-                        p.height
+                        if p.pid.is_none() {
+                            "Automatic resolution".into()
+                        } else {
+                            format!("{} × {}", p.width, p.height)
+                        }
                     ));
                     ui.horizontal(|ui| {
                         if i < 2 {
@@ -715,7 +730,11 @@ impl App {
             ui.separator();
             ui.label("Video, HEIC and AVIF require FFmpeg beside RustyPanel or on PATH.");
             ui.weak(self.path.display().to_string());
-            ui.label("RustyPanel 0.1.0   ·   GPLv3");
+            ui.label(concat!(
+                "RustyPanel ",
+                env!("CARGO_PKG_VERSION"),
+                "   ·   GPLv3"
+            ));
         });
     }
 }
@@ -740,7 +759,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
         {
-            if shell::EXIT.load(std::sync::atomic::Ordering::Relaxed) {
+            if shell::EXIT.load(std::sync::atomic::Ordering::Acquire) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }

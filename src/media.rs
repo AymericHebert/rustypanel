@@ -228,3 +228,44 @@ mod tests {
         assert_eq!(preview(t.path()).unwrap().height(), 64);
     }
 }
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::lovingcool::Info;
+    use image::codecs::gif::GifEncoder;
+    #[test]
+    fn gif_and_png_on_auto_detected_panel() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let png = temp.path().join("écran 1.png");
+        let gif = temp.path().join("écran 2.gif");
+        let input = pattern(96, 96);
+        input.save(&png)?;
+        {
+            let mut writer = GifEncoder::new(File::create(&gif)?);
+            for img in [&input, &input.rotate180()] {
+                writer.encode_frame(image::Frame::new(img.to_rgba8()))?;
+            }
+        }
+        let info = Info::parse(
+            &serde_json::json!({"cmd":"info","data":{"width":480,"height":480,"angle":270,"version":"3.1"}}),
+        )?;
+        let profile = Profile::builtins().remove(0);
+        let (w, h) = info.size(&profile)?;
+        for (file, count) in [(png, 1), (gif, 2)] {
+            assert_eq!(preview(&file)?.width(), 96);
+            let mut seen = 0;
+            for f in frames(&file, w, h)? {
+                let (img, _) = f?;
+                let jpg = encode(&fit(&img, w, h, &Fit::Fill), info.angle, 80 * 1024)?;
+                let bytes = packet(&jpg, &profile.protocol, info.version > 2.8);
+                assert_eq!(bytes.len(), jpg.len() + 6);
+                let decoded = image::load_from_memory(&bytes[4..bytes.len() - 2])?;
+                assert_eq!((decoded.width(), decoded.height()), (480, 480));
+                seen += 1;
+            }
+            assert_eq!(seen, count);
+        }
+        Ok(())
+    }
+}
