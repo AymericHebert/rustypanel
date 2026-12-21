@@ -1,248 +1,639 @@
-use anyhow::{Result, bail};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
-use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsIconic, PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
+#![allow(unsafe_op_in_unsafe_fn)]
+use crate::{media, play, portable::*, ui::*};
+use anyhow::{Result, ensure};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
 };
-
-pub static EXIT: AtomicBool = AtomicBool::new(false);
-
-// A hidden viewport may never paint again. Wake the actual root HWND from the
-// tray's Win32 event handler before asking egui to process another frame.
-fn activate(window: isize, exit: bool) {
-    let hwnd = window as *mut std::ffi::c_void;
-    if exit {
-        EXIT.store(true, Ordering::Release);
-    }
-    // The tray belongs to the app and is dropped before the root window.
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, Threading::*},
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+const ICON: u32 = WM_APP + 4;
+const OPEN: u32 = WM_APP + 5;
+const CLASS: *const u16 = w!("RustyPanelNative");
+const OWNER: *const u16 = w!("RustyPanel.Controller");
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+pub fn error(s: &str) {
     unsafe {
-        ShowWindowAsync(
-            hwnd,
-            if IsIconic(hwnd) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
-        if exit {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        MessageBoxW(null_mut(), wide(s).as_ptr(), w!("RustyPanel"), MB_ICONERROR);
+    }
+}
+fn startup(toggle: bool) -> Result<bool> {
+    use winreg::{RegKey, enums::*};
+    let (k, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+    let enabled = k.get_value::<String, _>("RustyPanel").is_ok();
+    if toggle {
+        if enabled {
+            k.delete_value("RustyPanel")?
         } else {
-            SetForegroundWindow(hwnd);
+            k.set_value(
+                "RustyPanel",
+                &format!("\"{}\" --tray", std::env::current_exe()?.display()),
+            )?
         }
     }
+    Ok(enabled)
 }
-pub struct Tray(u32);
-impl Drop for Tray {
-    fn drop(&mut self) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-        unsafe {
-            PostThreadMessageW(self.0, WM_QUIT, 0, 0);
-        }
+unsafe fn popup(hwnd: HWND, items: &[(&str, bool, bool)]) -> usize {
+    let m = CreatePopupMenu();
+    for (i, (s, checked, disabled)) in items.iter().enumerate() {
+        let flags = if s.is_empty() {
+            MF_SEPARATOR
+        } else if *checked {
+            MF_CHECKED
+        } else if *disabled {
+            MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(m, flags, i + 1, wide(s).as_ptr());
     }
+    let mut p = POINT::default();
+    GetCursorPos(&mut p);
+    SetForegroundWindow(hwnd);
+    let id = TrackPopupMenu(
+        m,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        p.x,
+        p.y,
+        0,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(m);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    id as usize
 }
-
-// The notification icon owns a separate message queue. It must remain usable
-// even while the graphics driver, shell dialog or main event loop is blocked.
-pub fn tray(
-    cc: &eframe::CreationContext<'_>,
-    notes: std::sync::mpsc::Sender<&'static str>,
-) -> Result<Tray> {
-    let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
-        bail!("Cannot get RustyPanel window")
+enum Event {
+    Show,
+    Menu,
+    Close,
+    Paint,
+    Tick,
+    Wheel(i32),
+    Click(i32, i32),
+    Drop(Vec<PathBuf>, i32),
+    RestoreIcon,
+    Exit,
+}
+thread_local! {
+ static EVENTS:RefCell<VecDeque<Event>>=RefCell::default();
+ static RESTART:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
+fn enqueue(e: Event) {
+    EVENTS.with(|q| q.borrow_mut().push_back(e))
+}
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &ps);
+            enqueue(Event::Paint)
+        }
+        WM_GETMINMAXINFO => {
+            (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 820, y: 500 };
+        }
+        WM_CLOSE => enqueue(Event::Close),
+        WM_ENDSESSION if wp != 0 => enqueue(Event::Exit),
+        WM_TIMER => enqueue(Event::Tick),
+        WM_MOUSEWHEEL => enqueue(Event::Wheel((wp >> 16) as i16 as i32)),
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            enqueue(Event::Click(lp as i16 as i32, (lp >> 16) as i16 as i32))
+        }
+        WM_DROPFILES => {
+            let drop = wp as HDROP;
+            let mut pt = POINT::default();
+            DragQueryPoint(drop, &mut pt);
+            let mut files = vec![];
+            for i in 0..DragQueryFileW(drop, u32::MAX, null_mut(), 0) {
+                let n = DragQueryFileW(drop, i, null_mut(), 0);
+                let mut buf = vec![0; n as usize + 1];
+                DragQueryFileW(drop, i, buf.as_mut_ptr(), n + 1);
+                files.push(std::ffi::OsString::from_wide(&buf[..n as usize]).into());
+            }
+            DragFinish(drop);
+            enqueue(Event::Drop(files, pt.y))
+        }
+        OPEN => enqueue(Event::Show),
+        ICON => match lp as u32 {
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => enqueue(Event::Show),
+            WM_RBUTTONUP | WM_CONTEXTMENU => enqueue(Event::Menu),
+            _ => (),
+        },
+        _ if msg != 0 && msg == RESTART.with(|v| v.get()) => enqueue(Event::RestoreIcon),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+unsafe fn register() -> Result<HICON> {
+    let module = GetModuleHandleW(null());
+    let icon = LoadIconW(module, 1usize as _);
+    let wc = WNDCLASSW {
+        hInstance: module,
+        lpfnWndProc: Some(proc),
+        hIcon: icon,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: CLASS,
+        style: CS_HREDRAW | CS_VREDRAW,
+        ..Default::default()
     };
-    let window = handle.hwnd.get();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("notification area".into())
-        .spawn(move || {
-            use windows_sys::Win32::{
-                System::Threading::GetCurrentThreadId,
-                UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage},
-            };
-            let icon = match build_icon() {
-                Ok(icon) => icon,
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    return;
-                }
-            };
-            unsafe {
-                if tx.send(Ok(GetCurrentThreadId())).is_err() {
-                    return;
-                }
-                let mut msg = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                    // Dispatch outside the tray window procedure. A popup pumps its
-                    // own messages and must not recursively borrow tray state.
-                    while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                        match event {
-                            TrayIconEvent::Click {
-                                button: MouseButton::Left,
-                                button_state: MouseButtonState::Up,
-                                ..
-                            }
-                            | TrayIconEvent::DoubleClick {
-                                button: MouseButton::Left,
-                                ..
-                            } => activate(window, false),
-                            TrayIconEvent::Click {
-                                button: MouseButton::Right,
-                                button_state: MouseButtonState::Up,
-                                position,
-                                ..
-                            } => {
-                                let _ = notes.send("tray menu");
-                                match popup(
-                                    icon.window_handle(),
-                                    position.x as i32,
-                                    position.y as i32,
-                                ) {
-                                    OPEN => {
-                                        let _ = notes.send("tray open");
-                                        activate(window, false)
-                                    }
-                                    QUIT => {
-                                        // Request a normal close first. This thread remains
-                                        // independent even if the UI is stuck in a driver.
-                                        let _ = notes.send("tray exit");
-                                        activate(window, true);
-                                        for _ in 0..120 {
-                                            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                                                PM_REMOVE, PeekMessageW, WM_QUIT,
-                                            };
-                                            if PeekMessageW(
-                                                &mut msg,
-                                                std::ptr::null_mut(),
-                                                WM_QUIT,
-                                                WM_QUIT,
-                                                PM_REMOVE,
-                                            ) != 0
-                                            {
-                                                return;
-                                            }
-                                            std::thread::sleep(std::time::Duration::from_millis(
-                                                50,
-                                            ));
-                                        }
-                                        // Only the current process, only on explicit Exit.
-                                        use windows_sys::Win32::System::Threading::{
-                                            GetCurrentProcess, TerminateProcess,
-                                        };
-                                        TerminateProcess(GetCurrentProcess(), 1);
-                                        return;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
+    ensure!(
+        RegisterClassW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS,
+        "Cannot register window"
+    );
+    Ok(icon)
+}
+unsafe fn window(hidden: bool) -> Result<HWND> {
+    let mut area = RECT::default();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
+    let w = (area.right - area.left - 32).clamp(820, 1050);
+    let h = (area.bottom - area.top - 32).clamp(500, 1030);
+    let hwnd = CreateWindowExW(
+        0,
+        CLASS,
+        if hidden {
+            OWNER
+        } else {
+            w!("RustyPanel 0.2.0")
+        },
+        if hidden {
+            WS_POPUP
+        } else {
+            WS_OVERLAPPEDWINDOW
+        },
+        area.left + (area.right - area.left - w) / 2,
+        area.top + (area.bottom - area.top - h) / 2,
+        w,
+        h,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    ensure!(!hwnd.is_null(), "Cannot create window");
+    if !hidden {
+        DragAcceptFiles(hwnd, 1);
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, v: &i32, len: u32) -> i32;
+        }
+        DwmSetWindowAttribute(hwnd, 20, &1, 4);
+    }
+    Ok(hwnd)
+}
+enum Update {
+    Import(Result<Vec<PathBuf>>, Option<usize>),
+    Vendors(usize),
+}
+type Thumbs = Receiver<(PathBuf, image::RgbaImage)>;
+struct App {
+    owner: HWND,
+    main: HWND,
+    icon: HICON,
+    view: View,
+    config: Config,
+    workers: Vec<play::Worker>,
+    status: Vec<String>,
+    thumbs: Option<Thumbs>,
+    tx: Sender<Update>,
+    rx: Receiver<Update>,
+    exit: bool,
+}
+impl App {
+    unsafe fn tray(&self, op: u32) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as _,
+            hWnd: self.owner,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            hIcon: self.icon,
+            uCallbackMessage: ICON,
+            ..Default::default()
+        };
+        let tip = wide("RustyPanel");
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+        Shell_NotifyIconW(op, &data) != 0
+    }
+    fn refresh(&mut self) {
+        if self.main.is_null() {
+            return;
+        }
+        let mut paths = library(&self.config.library());
+        self.view.files = paths.clone();
+        for panel in &self.config.panels {
+            if let Some(file) = &panel.file
+                && !paths.contains(file)
+            {
+                paths.push(file.clone())
+            }
+        }
+        self.view.thumbs.retain(|k, _| paths.contains(k));
+        paths.retain(|p| !self.view.thumbs.contains_key(p));
+        let (tx, rx) = mpsc::sync_channel(6);
+        self.thumbs = Some(rx);
+        thread::spawn(move || {
+            for p in paths {
+                if let Ok(img) = media::preview(&p) {
+                    let mut pic = img.thumbnail(448, 248).into_rgba8();
+                    for px in pic.chunks_exact_mut(4) {
+                        px.swap(0, 2)
+                    }
+                    if tx.send((p, pic)).is_err() {
+                        break;
                     }
                 }
             }
-        })?;
-    Ok(Tray(rx.recv_timeout(std::time::Duration::from_secs(4))??))
-}
-const OPEN: i32 = 1;
-const QUIT: i32 = 2;
-fn popup(owner: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) -> i32 {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    // TPM_RETURNCMD returns the chosen ID directly, without WM_COMMAND
-    // routing through the application's window or a menu subclass.
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return 0;
+        });
+    }
+    fn import(&self, target: Option<usize>, files: Option<Vec<PathBuf>>) {
+        let dir = self.config.library();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let files = files.or_else(|| {
+                let dlg = rfd::FileDialog::new().add_filter(
+                    "Wallpapers",
+                    &[
+                        "gif", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "ico", "avif",
+                        "heic", "zt", "mp4", "mov", "avi", "webm", "wmv", "mkv",
+                    ],
+                );
+                if target.is_some() {
+                    dlg.pick_file().map(|f| vec![f])
+                } else {
+                    dlg.pick_files()
+                }
+            });
+            if let Some(paths) = files {
+                let result = paths.iter().map(|p| import(&dir, p, None)).collect();
+                let _ = tx.send(Update::Import(result, target));
+            }
+        });
+    }
+    fn apply(&mut self, i: usize) -> Result<()> {
+        let p = self.config.panels[i].clone();
+        self.workers[i]
+            .tx
+            .send(Some(p))
+            .map_err(|_| anyhow::anyhow!("Display worker stopped"))?;
+        self.config.save()
+    }
+    fn assign(&mut self, i: usize, path: Option<PathBuf>) -> Result<()> {
+        self.config.panels[i].file = path;
+        self.apply(i)
+    }
+    unsafe fn remove(&mut self, path: &Path) -> Result<()> {
+        let question = format!(
+            "Move {} to the Recycle Bin?\nAny screen using it will return to its placeholder.",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        if MessageBoxW(
+            self.main,
+            wide(&question).as_ptr(),
+            w!("RustyPanel"),
+            MB_OKCANCEL | MB_ICONQUESTION,
+        ) != IDOK
+        {
+            return Ok(());
         }
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            OPEN as usize,
-            windows_sys::w!("Open RustyPanel"),
-        );
-        AppendMenuW(menu, MF_STRING, QUIT as usize, windows_sys::w!("Exit"));
-        SetForegroundWindow(owner);
-        let choice = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-            x,
-            y,
-            0,
-            owner,
-            std::ptr::null(),
-        );
-        DestroyMenu(menu);
-        PostMessageW(owner, WM_NULL, 0, 0);
-        choice
+        let mut from = wide(&path.to_string_lossy());
+        from.push(0);
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: self.main,
+            wFunc: FO_DELETE,
+            pFrom: from.as_ptr(),
+            fFlags: (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as _,
+            ..Default::default()
+        };
+        ensure!(SHFileOperationW(&mut op) == 0, "Cannot remove wallpaper");
+        if op.fAnyOperationsAborted == 0 && !path.exists() {
+            for i in 0..2 {
+                if self.config.panels[i].file.as_deref() == Some(path) {
+                    self.assign(i, None)?
+                }
+            }
+            self.refresh()
+        }
+        Ok(())
+    }
+    unsafe fn action(&mut self, action: Action) -> Result<()> {
+        let h = self.main;
+        let item = |s| (s, false, false);
+        match action {
+            Action::Pick(i) => self.import(Some(i), None),
+            Action::Add => self.import(None, None),
+            Action::Power(i) => {
+                let p = &mut self.config.panels[i];
+                p.enabled = !p.enabled;
+                self.apply(i)?
+            }
+            Action::Rotate(i) => {
+                let p = &mut self.config.panels[i];
+                let angles = [None, Some(0), Some(90), Some(180), Some(270)];
+                let opts = ["Automatic", "0°", "90°", "180°", "270°"];
+                let menu: Vec<_> = opts
+                    .iter()
+                    .zip(angles)
+                    .map(|(s, a)| (*s, p.profile.rotation == a, false))
+                    .collect();
+                let choice = popup(h, &menu);
+                if choice > 0 {
+                    p.profile.rotation = angles[choice - 1];
+                    self.apply(i)?
+                }
+            }
+            Action::Stats => {
+                let p = &mut self.config.panels[0];
+                match popup(
+                    h,
+                    &[
+                        ("Show CPU / GPU stats", p.stats, false),
+                        item(""),
+                        ("Top", p.top, false),
+                        ("Bottom", !p.top, false),
+                        item(""),
+                        ("Small", p.size == 60, false),
+                        ("Medium", p.size == 80, false),
+                        ("Large", p.size == 100, false),
+                        ("Extra large", p.size == 130, false),
+                    ],
+                ) {
+                    1 => p.stats = !p.stats,
+                    3 => p.top = true,
+                    4 => p.top = false,
+                    n @ 6..=9 => p.size = [60, 80, 100, 130][n - 6],
+                    _ => return Ok(()),
+                }
+                self.apply(0)?
+            }
+            Action::Folder => {
+                std::process::Command::new("explorer.exe")
+                    .arg(self.config.library())
+                    .spawn()?;
+            }
+            Action::Vendor => {
+                let dir = self.config.library();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let n = library(&dir).len();
+                    vendors(&dir);
+                    let _ = tx.send(Update::Vendors(library(&dir).len().saturating_sub(n)));
+                });
+            }
+            Action::Tile(p) => match popup(
+                h,
+                &[
+                    item("Show on LOVINGCOOL"),
+                    item("Show on Thermalright"),
+                    item("Show on both screens"),
+                    item(""),
+                    item("Show in folder"),
+                    item("Remove from library"),
+                ],
+            ) {
+                n @ 1..=2 => self.assign(n - 1, Some(p))?,
+                3 => {
+                    self.assign(0, Some(p.clone()))?;
+                    self.assign(1, Some(p))?
+                }
+                5 => {
+                    std::process::Command::new("explorer.exe")
+                        .arg("/select,")
+                        .arg(p)
+                        .spawn()?;
+                }
+                6 => self.remove(&p)?,
+                _ => (),
+            },
+        }
+        Ok(())
+    }
+    unsafe fn handle(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Show => {
+                if self.main.is_null() {
+                    self.main = window(false)?;
+                    self.refresh();
+                }
+                ShowWindow(
+                    self.main,
+                    if IsIconic(self.main) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+                SetForegroundWindow(self.main);
+            }
+            Event::Menu => {
+                let a = format!("LOVINGCOOL   {}", self.status[0]);
+                let b = format!("Thermalright   {}", self.status[1]);
+                match popup(
+                    self.owner,
+                    &[
+                        ("Open RustyPanel", false, false),
+                        ("", false, false),
+                        (&a, false, true),
+                        (&b, false, true),
+                        ("", false, false),
+                        ("Start with Windows", startup(false).unwrap_or(false), false),
+                        ("Exit", false, false),
+                    ],
+                ) {
+                    1 => enqueue(Event::Show),
+                    6 => {
+                        startup(true)?;
+                    }
+                    7 => self.exit = true,
+                    _ => (),
+                }
+            }
+            Event::Close => {
+                if !self.main.is_null() {
+                    DestroyWindow(self.main);
+                    self.main = null_mut();
+                    self.view = View::default();
+                    self.thumbs = None;
+                }
+            }
+            Event::Exit => self.exit = true,
+            Event::RestoreIcon => {
+                self.tray(NIM_ADD);
+            }
+            Event::Click(x, y) => {
+                if let Some(a) = self.view.hit(x, y) {
+                    self.action(a)?
+                }
+            }
+            Event::Wheel(n) => self.view.scroll = (self.view.scroll - n).clamp(0, self.view.max),
+            Event::Drop(files, y) => {
+                let target = self.view.hits.iter().find_map(|(r, a)| {
+                    if let Action::Pick(i) = a
+                        && y >= r.top - 125
+                        && y < r.bottom + 20
+                    {
+                        Some(*i)
+                    } else {
+                        None
+                    }
+                });
+                self.import(target, Some(files));
+            }
+            Event::Tick => {
+                let mut dirty = false;
+                for (worker, status) in self.workers.iter().zip(&mut self.status) {
+                    for value in worker.states.try_iter() {
+                        dirty |= value != *status;
+                        *status = value;
+                    }
+                }
+                if let Some(rx) = &self.thumbs {
+                    for (path, img) in rx.try_iter().take(12) {
+                        self.view.thumbs.insert(path, img);
+                        dirty = true;
+                    }
+                }
+                while let Ok(update) = self.rx.try_recv() {
+                    self.refresh();
+                    dirty = true;
+                    match update {
+                        Update::Import(r, target) => {
+                            if let (Some(i), Some(path)) = (target, r?.into_iter().next()) {
+                                self.assign(i, Some(path))?
+                            }
+                        }
+                        Update::Vendors(n) => {
+                            MessageBoxW(
+                                self.main,
+                                wide(&format!("{n} new wallpapers imported.")).as_ptr(),
+                                w!("RustyPanel"),
+                                MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                }
+                if !dirty {
+                    return Ok(());
+                }
+            }
+            Event::Paint => (),
+        }
+        if !self.main.is_null() && IsIconic(self.main) == 0 {
+            let dc = GetDC(self.main);
+            if !dc.is_null() {
+                self.view
+                    .paint(self.main, dc, &self.config, &self.status, self.icon);
+                ReleaseDC(self.main, dc);
+            }
+        }
+        Ok(())
     }
 }
-fn build_icon() -> Result<TrayIcon> {
-    let im = image::load_from_memory(super::ICON)?.into_rgba8();
-    Ok(TrayIconBuilder::new()
-        .with_icon(tray_icon::Icon::from_rgba(im.into_raw(), 256, 256)?)
-        .with_tooltip("RustyPanel")
-        .with_menu_on_left_click(false)
-        .build()?)
+pub fn run() -> Result<()> {
+    unsafe {
+        let lock = CreateMutexW(null(), 0, w!("Local\\RustyPanel.Native"));
+        ensure!(!lock.is_null(), "Cannot start RustyPanel");
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let h = FindWindowW(CLASS, OWNER);
+            if !h.is_null() {
+                PostMessageW(h, OPEN, 0, 0);
+            }
+            return Ok(());
+        }
+        let config = Config::read(std::env::current_exe()?.parent().unwrap().to_owned())?;
+        let icon = register()?;
+        RESTART.with(|v| v.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
+        let owner = window(true)?;
+        let (tx, rx) = mpsc::channel();
+        let mut app = App {
+            owner,
+            main: null_mut(),
+            icon,
+            view: View::default(),
+            workers: config.panels.iter().cloned().map(play::start).collect(),
+            config,
+            status: vec!["Connecting…".into(); 2],
+            thumbs: None,
+            tx,
+            rx,
+            exit: false,
+        };
+        ensure!(app.tray(NIM_ADD), "Could not add the RustyPanel tray icon");
+        SetTimer(owner, 1, 250, None);
+        if !std::env::args().any(|s| s == "--tray" || s == "-tray") {
+            PostMessageW(owner, OPEN, 0, 0);
+        }
+        let mut msg = MSG::default();
+        while !app.exit && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            while let Some(e) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
+                if let Err(e) = app.handle(e) {
+                    error(&format!("{e:#}"))
+                }
+                if app.exit {
+                    break;
+                }
+            }
+        }
+        app.tray(NIM_DELETE);
+        KillTimer(owner, 1);
+        DestroyWindow(owner);
+        for w in &app.workers {
+            let _ = w.tx.send(None);
+        }
+        let until = Instant::now() + Duration::from_millis(1200);
+        while app.workers.iter().any(|w| !w.thread.is_finished()) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        CloseHandle(lock);
+    }
+    Ok(())
 }
 
 #[test]
-fn hidden_window_can_be_reopened_and_closed() {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    // Use an independent test window with a predefined Windows class.
+fn close_and_reopen() {
     unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            windows_sys::w!("STATIC"),
-            windows_sys::w!("RustyPanel test"),
-            WS_POPUP,
-            0,
-            0,
-            16,
-            16,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-        );
-        assert!(!hwnd.is_null());
-        assert_eq!(IsWindowVisible(hwnd), 0);
-        activate(hwnd as isize, false);
-        let mut pending = std::mem::zeroed();
-        while PeekMessageW(&mut pending, hwnd, 0, 0, PM_REMOVE) != 0 {
-            DispatchMessageW(&pending);
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::read(dir.path().into()).unwrap();
+        let icon = register().unwrap();
+        let owner = window(true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut app = App {
+            owner,
+            main: null_mut(),
+            icon,
+            view: View::default(),
+            workers: vec![],
+            config,
+            status: vec!["480 × 480    270°".into(), "Disconnected".into()],
+            thumbs: None,
+            tx,
+            rx,
+            exit: false,
+        };
+        for _ in 0..3 {
+            app.handle(Event::Show).unwrap();
+            let h = app.main;
+            assert!(IsWindow(h) != 0 && app.view.hits.len() >= 10);
+            app.handle(Event::Close).unwrap();
+            assert!(IsWindow(h) == 0 && IsWindow(owner) != 0);
         }
-        assert_ne!(IsWindowVisible(hwnd), 0);
-        assert!(!EXIT.load(Ordering::Acquire));
-        ShowWindow(hwnd, SW_HIDE);
-        activate(hwnd as isize, true);
-        let mut msg = std::mem::zeroed();
-        assert_ne!(
-            PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE),
-            0
-        );
-        assert!(EXIT.swap(false, Ordering::AcqRel));
-        DispatchMessageW(&msg);
-        assert_eq!(IsWindow(hwnd), 0);
+        DestroyWindow(owner);
     }
-}
-pub fn startup(enable: bool) -> Result<()> {
-    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
-    if enable {
-        key.set_value(
-            "RustyPanel",
-            &format!("\"{}\" --tray", std::env::current_exe()?.display()),
-        )?
-    } else {
-        if let Err(e) = key.delete_value("RustyPanel") {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e.into());
-            }
-        }
-    }
-    Ok(())
 }

@@ -62,54 +62,32 @@ impl Profile {
         ]
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Fit {
-    Fill,
-    #[default]
-    Contain,
-    Stretch,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display {
     pub profile: Profile,
     pub file: Option<PathBuf>,
-    pub fit: Fit,
-    #[serde(default = "full_size")]
-    pub scale: u8,
     pub enabled: bool,
     pub stats: bool,
-}
-fn full_size() -> u8 {
-    100
+    pub top: bool,
+    pub size: u32,
+    pub interval: u64,
+    pub min_frame: Option<u64>,
+    pub anim_percent: Option<u32>,
+    pub port: Option<String>,
 }
 impl From<Profile> for Display {
     fn from(profile: Profile) -> Self {
         Self {
             profile,
             file: None,
-            fit: Fit::Contain,
-            scale: 100,
             enabled: true,
             stats: false,
-        }
-    }
-}
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
-pub struct Settings {
-    pub panels: Vec<Display>,
-    pub files: Vec<PathBuf>,
-    pub theme: String,
-    pub tray: bool,
-    pub startup: bool,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            panels: Profile::builtins().into_iter().map(Into::into).collect(),
-            files: vec![],
-            theme: "System".into(),
-            tray: true,
-            startup: false,
+            top: false,
+            size: 80,
+            interval: 1000,
+            min_frame: None,
+            anim_percent: None,
+            port: None,
         }
     }
 }
@@ -181,41 +159,4 @@ mod tests {
         p.height = 0;
         assert!(p.validate().is_err());
     }
-}
-
-impl Settings {
-    pub fn load(bytes: &[u8]) -> serde_json::Result<Self> {
-        // v0.1.1 defaulted to a center crop. Migrate that default on the
-        // adaptive LOVINGCOOL panel only. Respect subsequent fit choices.
-        let json: serde_json::Value = serde_json::from_slice(bytes)?;
-        let old = json["panels"][0].get("scale").is_none();
-        let mut cfg: Self = serde_json::from_value(json)?;
-        if old
-            && let Some(panel) = cfg.panels.first_mut()
-            && panel.profile.protocol == Protocol::LovingCool
-            && panel.profile.pid.is_none()
-            && panel.fit == Fit::Fill
-        {
-            panel.fit = Fit::Contain;
-        }
-        Ok(cfg)
-    }
-}
-
-#[test]
-fn migrate_old_crop_once() {
-    let mut json = serde_json::to_value(Settings::default()).unwrap();
-    json["panels"][0]["fit"] = "Fill".into();
-    json["panels"][0].as_object_mut().unwrap().remove("scale");
-    let mut cfg = Settings::load(&serde_json::to_vec(&json).unwrap()).unwrap();
-    assert_eq!(cfg.panels[0].scale, 100);
-    assert_eq!(cfg.panels[0].fit, Fit::Contain);
-    cfg.panels[0].fit = Fit::Fill;
-    assert_eq!(
-        Settings::load(&serde_json::to_vec(&cfg).unwrap())
-            .unwrap()
-            .panels[0]
-            .fit,
-        Fit::Fill
-    );
 }

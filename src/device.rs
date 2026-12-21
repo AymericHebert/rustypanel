@@ -71,22 +71,6 @@ fn paths() -> Vec<String> {
             .collect()
     }
 }
-pub fn devices() -> Vec<(u16, u16)> {
-    let mut list: Vec<_> = paths()
-        .iter()
-        .filter_map(|s| {
-            let (_, v) = s.split_once("vid_")?;
-            let (_, p) = v.split_once("pid_")?;
-            Some((
-                u16::from_str_radix(v.get(..4)?, 16).ok()?,
-                u16::from_str_radix(p.get(..4)?, 16).ok()?,
-            ))
-        })
-        .collect();
-    list.sort();
-    list.dedup();
-    list
-}
 struct Bulk {
     _file: std::fs::File,
     h: Handle,
@@ -199,6 +183,8 @@ impl Bulk {
     }
 }
 enum Link {
+    #[cfg(test)]
+    Capture(Vec<Vec<u8>>),
     Serial(Box<dyn SerialPort>, f32, Instant),
     Usb(Bulk),
 }
@@ -210,7 +196,8 @@ pub struct Device {
     pub modern: bool,
 }
 impl Device {
-    pub fn open(p: &Profile, excluded: &[(u16, u16)]) -> Result<Self> {
+    pub fn open(display: &Display) -> Result<Self> {
+        let p = &display.profile;
         if p.protocol == Protocol::Thermalright {
             let b = Bulk::open(p)?;
             let mut hello = [0u8; 2048];
@@ -225,10 +212,11 @@ impl Device {
             );
             let w = u32::from_le_bytes(r[24..28].try_into()?);
             let h = u32::from_le_bytes(r[28..32].try_into()?).saturating_sub(r[44] as u32);
-            ensure!(
-                (w, h) == (p.width, p.height),
-                "Device reports {w} × {h}. Check profile"
-            );
+            let (w, h) = if (64..=4096).contains(&w) && (64..=4096).contains(&h) {
+                (w, h)
+            } else {
+                (1920, 462)
+            };
             return Ok(Self {
                 link: Link::Usb(b),
                 size: (w, h),
@@ -241,7 +229,7 @@ impl Device {
                 modern: false,
             });
         }
-        let port=serialport::available_ports()?.into_iter().find(|d|matches!(&d.port_type,SerialPortType::UsbPort(u) if u.vid==p.vid && p.pid.map_or(!excluded.contains(&(u.vid,u.pid)),|id|u.pid==id))).context("Disconnected")?;
+        let port=serialport::available_ports()?.into_iter().find(|d|matches!(&d.port_type,SerialPortType::UsbPort(u) if u.vid==p.vid && p.pid.is_none_or(|id|id==u.pid) && display.port.as_ref().is_none_or(|port|port.eq_ignore_ascii_case(&d.port_name)))).context("Disconnected")?;
         let mut s = serialport::new(port.port_name, 2000000)
             .timeout(Duration::from_millis(100))
             .open()
@@ -302,6 +290,8 @@ impl Device {
     }
     pub fn send(&mut self, b: &[u8]) -> Result<()> {
         match &mut self.link {
+            #[cfg(test)]
+            Link::Capture(v) => v.push(b.to_vec()),
             Link::Usb(dev) => {
                 dev.write(b)?;
                 if dev.read().is_err() {
@@ -325,8 +315,8 @@ impl Device {
         Ok(())
     }
 }
-impl Drop for Device {
-    fn drop(&mut self) {
+impl Device {
+    pub fn shutdown(&mut self) {
         if let Link::Serial(s, v, _) = &mut self.link {
             if *v >= 2.8 {
                 let _ = s.write_all(&[255, 217, 255, 217]);
@@ -334,6 +324,59 @@ impl Drop for Device {
             if *v >= 3.1 {
                 let _ = s.write_all(&command(33));
             }
+            sleep(Duration::from_millis(100));
         }
+    }
+}
+#[test]
+fn switch_gif_and_png_on_txw818() {
+    use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    let dir = tempfile::tempdir().unwrap();
+    let gif = dir.path().join("sample.gif");
+    let png = dir.path().join("sample.png");
+    let mut enc = GifEncoder::new(std::fs::File::create(&gif).unwrap());
+    for c in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+        enc.encode_frame(Frame::from_parts(
+            RgbaImage::from_pixel(32, 64, Rgba(c)),
+            0,
+            0,
+            Delay::from_numer_denom_ms(50, 1),
+        ))
+        .unwrap();
+    }
+    drop(enc);
+    RgbaImage::from_pixel(48, 32, Rgba([0, 0, 255, 255]))
+        .save(&png)
+        .unwrap();
+    let mut dev = Device {
+        link: Link::Capture(vec![]),
+        angle: 270,
+        size: (480, 480),
+        limit: 81920,
+        modern: true,
+    };
+    let mut d = Display::from(Profile::builtins().remove(0));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    for i in 0..6 {
+        d.file = Some(if i % 2 == 0 { gif.clone() } else { png.clone() });
+        let mut sent = 0;
+        crate::play::stream(&mut dev, &d, &tx, &mut |wait| {
+            if !wait.is_zero() {
+                sent += 1;
+            }
+            sent >= 2
+        })
+        .unwrap();
+    }
+    let Link::Capture(sent) = dev.link else {
+        panic!()
+    };
+    assert_eq!(sent.len(), 12);
+    for (i, buf) in sent.iter().enumerate() {
+        let data = &buf[4..buf.len() - 2];
+        assert_eq!(buf, &packet(data, &Protocol::LovingCool, true));
+        let frame = image::load_from_memory(data).unwrap().into_rgb8();
+        assert_eq!(frame.dimensions(), (480, 480));
+        assert!(frame.get_pixel(240, 240).0[(i % 4).min(2)] > 220);
     }
 }
