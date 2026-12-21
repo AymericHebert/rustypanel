@@ -25,12 +25,26 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1110., 760.])
         .with_min_inner_size([900., 620.])
         .with_icon(eframe::icon_data::from_png_bytes(ICON).unwrap());
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    #[cfg(windows)]
+    {
+        options.renderer = eframe::Renderer::Glow;
+        if !std::env::args().any(|a| a == "--opengl") {
+            options.renderer = eframe::Renderer::Wgpu;
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+                &mut options.wgpu_options.wgpu_setup
+            {
+                setup.instance_descriptor.backends = wgpu::Backends::DX12;
+                setup.power_preference = wgpu::PowerPreference::LowPower;
+            }
+        }
+    }
     eframe::run_native(
         "RustyPanel",
-        eframe::NativeOptions {
-            viewport,
-            ..Default::default()
-        },
+        options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
 }
@@ -83,7 +97,10 @@ impl Worker {
         }
     }
     fn text(&self) -> String {
-        self.status.lock().unwrap().clone()
+        self.status
+            .try_lock()
+            .map(|status| status.clone())
+            .unwrap_or_else(|_| "Updating…".into())
     }
 }
 impl Drop for Worker {
@@ -117,6 +134,10 @@ struct App {
     #[cfg(windows)]
     tray: Option<shell::Tray>,
     first: bool,
+    writer: SettingsWriter,
+    trace: Trace,
+    #[cfg(windows)]
+    picker: Option<mpsc::Receiver<(Option<Profile>, Vec<PathBuf>)>>,
 }
 fn texture(c: &Context, img: &image::DynamicImage) -> TextureHandle {
     let rgba = img.to_rgba8();
@@ -217,11 +238,14 @@ fn show_img(ui: &mut Ui, t: Option<&TextureHandle>, size: Vec2, mode: &Fit, scal
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let ctx = &cc.egui_ctx;
         let path = directories::ProjectDirs::from("", "", "RustyPanel")
             .unwrap()
             .config_dir()
             .join("settings.json");
+        Self::with_path(cc, path)
+    }
+    fn with_path(cc: &eframe::CreationContext<'_>, path: PathBuf) -> Self {
+        let ctx = &cc.egui_ctx;
         let mut msg = String::new();
         let cfg: Settings = fs::read(&path)
             .ok()
@@ -252,9 +276,22 @@ impl App {
                 c.request_repaint()
             }
         });
+        let trace = Trace::new(path.with_file_name("rustypanel.log"));
         #[cfg(windows)]
-        let tray = shell::tray(cc).map_err(|e| msg = e.to_string()).ok();
+        trace.note(if cc.wgpu_render_state.is_some() {
+            "DirectX 12"
+        } else {
+            "OpenGL"
+        });
+        #[cfg(windows)]
+        let tray = shell::tray(cc, trace.events.clone())
+            .map_err(|e| msg = e.to_string())
+            .ok();
         let mut a = Self {
+            writer: SettingsWriter::new(path.clone()),
+            trace,
+            #[cfg(windows)]
+            picker: None,
             cfg,
             path,
             msg,
@@ -306,14 +343,6 @@ impl App {
             }
         }
     }
-    fn save(&mut self) -> anyhow::Result<()> {
-        let dir = self.path.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut tmp, &self.cfg)?;
-        tmp.persist(&self.path)?;
-        Ok(())
-    }
     fn thumb(&mut self, path: &Path) -> Option<TextureHandle> {
         if !self.thumbs.contains_key(path) {
             let _ = self.sender.send(path.into());
@@ -333,21 +362,44 @@ impl App {
     fn choose(&mut self, target: Option<usize>) {
         #[cfg(windows)]
         {
-            let dialog = rfd::FileDialog::new().add_filter(
-                "Wallpapers",
-                &[
-                    "png", "bmp", "jpg", "jpeg", "gif", "tif", "tiff", "ico", "webp", "zt", "mp4",
-                    "mkv", "mov", "webm", "avi", "wmv", "avif", "heic",
-                ],
-            );
-            if target.is_some() {
-                if let Some(p) = dialog.pick_file() {
-                    self.add(p, target)
+            if self.picker.is_some() {
+                return;
+            }
+            let profile = target.map(|i| self.cfg.panels[i].profile.clone());
+            let (tx, rx) = mpsc::channel();
+            self.picker = Some(rx);
+            std::thread::spawn(move || {
+                let dialog = rfd::FileDialog::new().add_filter(
+                    "Wallpapers",
+                    &[
+                        "png", "bmp", "jpg", "jpeg", "gif", "tif", "tiff", "ico", "webp", "zt",
+                        "mp4", "mkv", "mov", "webm", "avi", "wmv", "avif", "heic",
+                    ],
+                );
+
+                let files = if profile.is_some() {
+                    dialog.pick_file().into_iter().collect()
+                } else {
+                    dialog.pick_files().unwrap_or_default()
+                };
+                let _ = tx.send((profile, files));
+            });
+        }
+    }
+    #[cfg(windows)]
+    fn poll_picker(&mut self) {
+        if let Some(rx) = &self.picker {
+            match rx.try_recv() {
+                Ok((profile, files)) => {
+                    self.picker = None;
+                    let target =
+                        profile.and_then(|p| self.cfg.panels.iter().position(|d| d.profile == p));
+                    for path in files {
+                        self.add(path, target)
+                    }
                 }
-            } else if let Some(ps) = dialog.pick_files() {
-                for p in ps {
-                    self.add(p, None)
-                }
+                Err(mpsc::TryRecvError::Disconnected) => self.picker = None,
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -390,7 +442,11 @@ impl App {
         for i in 0..self.cfg.panels.len() {
             let mut d = self.cfg.panels[i].clone();
             let s = self.workers[i].text();
-            let detected = *self.workers[i].resolution.lock().unwrap();
+            let detected = self.workers[i]
+                .resolution
+                .try_lock()
+                .ok()
+                .and_then(|size| *size);
             let (width, height) = detected.unwrap_or((d.profile.width, d.profile.height));
             let t = d.file.as_ref().and_then(|p| self.thumb(p));
             let mut pick = false;
@@ -756,6 +812,10 @@ impl App {
             ui.separator();
             ui.label("Video, HEIC and AVIF require FFmpeg beside RustyPanel or on PATH.");
             ui.weak(self.path.display().to_string());
+            ui.weak(format!(
+                "Diagnostics  ·  {}",
+                self.path.with_file_name("rustypanel.log").display()
+            ));
             ui.label(concat!(
                 "RustyPanel ",
                 env!("CARGO_PKG_VERSION"),
@@ -766,6 +826,7 @@ impl App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        self.trace.note("shutdown");
         let mut workers = std::mem::take(&mut self.workers);
         workers.extend(self.draft.test.take());
         for w in &workers {
@@ -783,9 +844,10 @@ impl Drop for App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.trace.tick(1);
         #[cfg(windows)]
         {
-            if shell::EXIT.load(std::sync::atomic::Ordering::Acquire) {
+            if self.tray.is_some() && shell::EXIT.load(std::sync::atomic::Ordering::Acquire) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }
@@ -794,10 +856,12 @@ impl eframe::App for App {
                     && ctx.cumulative_pass_nr() > 0
                     && std::env::args().any(|a| a == "--tray")
                 {
+                    self.trace.note("hidden to tray");
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
                 if self.cfg.tray && ctx.input(|i| i.viewport().close_requested()) {
                     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    self.trace.note("hidden to tray");
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
             }
@@ -826,7 +890,20 @@ impl eframe::App for App {
                 s.visuals.override_text_color = Some(Color32::from_gray(237));
             }
         });
-        while let Ok((path, result)) = self.results.try_recv() {
+        self.trace.tick(2);
+        while let Ok(result) = self.writer.results.try_recv() {
+            if let Err(e) = result {
+                self.msg = format!("Settings save failed · {e}");
+                self.trace.note("save failed")
+            } else {
+                self.trace.note("settings saved")
+            }
+        }
+        // Limit uploads to avoid holding up input on a large library.
+        for _ in 0..3 {
+            let Ok((path, result)) = self.results.try_recv() else {
+                break;
+            };
             match result {
                 Ok(im) => {
                     self.thumbs.insert(path, Some(texture(ctx, &im)));
@@ -834,7 +911,10 @@ impl eframe::App for App {
                 Err(e) => self.msg = format!("{} · {e}", label(&path)),
             }
         }
+        self.trace.tick(3);
         let before = self.cfg.clone();
+        #[cfg(windows)]
+        self.poll_picker();
         let mut drops: Vec<_> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -996,14 +1076,202 @@ impl eframe::App for App {
         if self.workers.is_empty() && self.draft.test.is_none() {
             self.restart()
         }
+        self.trace.tick(4);
         if before != self.cfg {
+            self.trace.note("selection or settings changed");
             if before.panels != self.cfg.panels && self.draft.test.is_none() {
                 self.restart()
             }
-            if let Err(e) = self.save() {
-                self.msg = e.to_string()
+            if self.writer.tx.send(self.cfg.clone()).is_err() {
+                self.msg = "Settings writer unavailable".into()
             }
+            self.trace.note("changes queued");
         }
         ctx.request_repaint_after(Duration::from_millis(750));
+        self.trace.tick(5);
+    }
+}
+
+struct SettingsWriter {
+    tx: mpsc::Sender<Settings>,
+    results: mpsc::Receiver<anyhow::Result<()>>,
+    done: mpsc::Receiver<()>,
+}
+impl SettingsWriter {
+    fn new(path: PathBuf) -> Self {
+        Self::spawn(move |settings| {
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer_pretty(&mut tmp, &settings)?;
+            tmp.persist(&path)?;
+            Ok(())
+        })
+    }
+    fn spawn(mut write: impl FnMut(Settings) -> anyhow::Result<()> + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (report, results) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(mut settings) = rx.recv() {
+                for newer in rx.try_iter() {
+                    settings = newer;
+                }
+                let _ = report.send(write(settings));
+            }
+            let _ = finished.send(());
+        });
+        Self { tx, results, done }
+    }
+}
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        drop(std::mem::replace(&mut self.tx, mpsc::channel().0));
+        let _ = self.done.recv_timeout(Duration::from_millis(700));
+    }
+}
+
+// Record stages only. No media paths, image bytes, or device identifiers.
+struct Trace {
+    events: mpsc::Sender<&'static str>,
+    heartbeat: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Trace {
+    fn new(path: PathBuf) -> Self {
+        use std::{
+            io::Write,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        let (events, rx) = mpsc::channel::<&'static str>();
+        let heartbeat = Arc::new(AtomicUsize::new(0));
+        let state = heartbeat.clone();
+        std::thread::spawn(move || {
+            let _ = fs::create_dir_all(path.parent().unwrap());
+            if path.metadata().is_ok_and(|m| m.len() > 65536) {
+                let _ = fs::rename(&path, path.with_extension("previous.log"));
+            }
+            let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path) else {
+                return;
+            };
+            let start = std::time::Instant::now();
+            let _ = writeln!(log, "RustyPanel {} session", env!("CARGO_PKG_VERSION"));
+            let mut last = 0;
+            let mut idle = 0;
+            loop {
+                let note = match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let tick = state.load(Ordering::Relaxed);
+                        if last != tick {
+                            last = tick;
+                            let resumed = idle >= 2;
+                            idle = 0;
+                            if !resumed {
+                                continue;
+                            }
+                            "UI resumed"
+                        } else {
+                            idle += 1;
+                            if idle != 2 {
+                                continue;
+                            }
+                            match tick % 8 {
+                                1 => "idle during update",
+                                2 => "idle during thumbnail upload",
+                                3 => "idle during layout",
+                                4 => "idle during selection",
+                                _ => "idle between frames",
+                            }
+                        }
+                    }
+                };
+                let _ = writeln!(log, "{} ms  {}", start.elapsed().as_millis(), note);
+            }
+        });
+        Self { events, heartbeat }
+    }
+    fn tick(&self, step: usize) {
+        use std::sync::atomic::Ordering;
+        let old = self.heartbeat.load(Ordering::Relaxed);
+        self.heartbeat
+            .store((old & !7).wrapping_add(8) + step, Ordering::Relaxed)
+    }
+    fn note(&self, event: &'static str) {
+        let _ = self.events.send(event);
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use eframe::App as _;
+
+    #[test]
+    fn switch_twice_and_close_while_save_is_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::with_path(&cc, dir.path().join("settings.json"));
+        app.msg.clear();
+        // Intercept the display channel so this test never opens a physical LCD.
+        let (cmd, selected) = mpsc::channel();
+        app.workers[0].control = cmd;
+        let a = dir.path().join("first.gif");
+        let b = dir.path().join("second.png");
+        let pattern = media::pattern(96, 96);
+        pattern.save(&a).unwrap();
+        pattern.save(&b).unwrap();
+        app.cfg.files = vec![a.clone(), b.clone()];
+        app.cfg.panels[0].file = Some(a.clone());
+        app.workers[0].display = app.cfg.panels[0].clone();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (started, observed) = mpsc::channel();
+        app.writer = SettingsWriter::spawn(move |_| {
+            started.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(4));
+            Ok(())
+        });
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1110., 760.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |c| app.update(c, &mut frame));
+        };
+        draw(&mut app, vec![]);
+        let mut click = |app: &mut App, pos| {
+            draw(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    }],
+                );
+            }
+            draw(app, vec![]);
+        };
+        for (i, expected) in [b, a].into_iter().enumerate() {
+            click(&mut app, pos2(83., 151.));
+            assert_eq!(app.page, 1);
+            click(&mut app, pos2(465., 180.));
+            assert_eq!(app.page, 0);
+            assert_eq!(selected.try_recv().unwrap().unwrap().file, Some(expected));
+            if i == 0 {
+                observed.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
+        }
+        click(&mut app, pos2(83., 257.));
+        assert_eq!(app.page, 3);
+        assert!(observed.try_recv().is_err());
+        drop(release);
+        drop(app);
+        assert!(selected.try_recv().unwrap().is_none());
     }
 }

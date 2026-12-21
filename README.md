@@ -2,7 +2,7 @@
 
 <img src="assets/layers.svg" alt="Layers" width="88">
 
-A Rust utility for cooler LCD wallpapers on Windows 10 and 11 x64. This is a hardware test build. The USB implementations have not yet been verified on physical panels.
+A Rust utility for cooler LCD wallpapers on Windows 10 and 11 x64. This is a hardware test build. LOVINGCOOL playback has been observed on a 480 × 480 screen. Verification of the switching fix on hardware is pending.
 
 ## First run
 
@@ -13,6 +13,12 @@ A Rust utility for cooler LCD wallpapers on Windows 10 and 11 x64. This is a har
 5. Closing the window keeps playback running by default. Click the tray icon or choose **Open RustyPanel** to restore the window. Use the tray menu to exit. If the main window stops responding for six seconds after you choose Exit, the tray terminates the process. Unsaved changes may be lost. Change startup, close behavior and appearance in Settings.
 
 Settings are stored under the user's roaming application data folder in RustyPanel/config/settings.json. Startup is opt-in and uses the current user's Windows Run key. Disable it before moving or deleting the executable.
+
+## Troubleshooting a frozen window
+
+Windows uses DirectX 12 by default in 0.1.3. To compare with the previous renderer, launch `rustypanel.exe --opengl`. Close any other RustyPanel instances first.
+
+A local log at `%APPDATA%\RustyPanel\config\rustypanel.log` records the renderer, settings saves, extended gaps between UI frames, and tray actions. The log contains no wallpaper paths or device serial numbers. An idle window can also mean it was minimized or hidden. If a switch freezes, choose Exit from the tray and keep the log for troubleshooting.
 
 ## Add a compatible display
 

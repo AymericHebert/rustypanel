@@ -1,10 +1,7 @@
 use anyhow::{Result, bail};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tray_icon::{
-    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem},
-};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
 };
@@ -47,7 +44,10 @@ impl Drop for Tray {
 
 // The notification icon owns a separate message queue. It must remain usable
 // even while the graphics driver, shell dialog or main event loop is blocked.
-pub fn tray(cc: &eframe::CreationContext<'_>) -> Result<Tray> {
+pub fn tray(
+    cc: &eframe::CreationContext<'_>,
+    notes: std::sync::mpsc::Sender<&'static str>,
+) -> Result<Tray> {
     let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
         bail!("Cannot get RustyPanel window")
     };
@@ -60,7 +60,7 @@ pub fn tray(cc: &eframe::CreationContext<'_>) -> Result<Tray> {
                 System::Threading::GetCurrentThreadId,
                 UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage},
             };
-            let _icon = match build_icon(window) {
+            let icon = match build_icon() {
                 Ok(icon) => icon,
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -75,55 +75,115 @@ pub fn tray(cc: &eframe::CreationContext<'_>) -> Result<Tray> {
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    // Dispatch outside the tray window procedure. A popup pumps its
+                    // own messages and must not recursively borrow tray state.
+                    while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                        match event {
+                            TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            }
+                            | TrayIconEvent::DoubleClick {
+                                button: MouseButton::Left,
+                                ..
+                            } => activate(window, false),
+                            TrayIconEvent::Click {
+                                button: MouseButton::Right,
+                                button_state: MouseButtonState::Up,
+                                position,
+                                ..
+                            } => {
+                                let _ = notes.send("tray menu");
+                                match popup(
+                                    icon.window_handle(),
+                                    position.x as i32,
+                                    position.y as i32,
+                                ) {
+                                    OPEN => {
+                                        let _ = notes.send("tray open");
+                                        activate(window, false)
+                                    }
+                                    QUIT => {
+                                        // Request a normal close first. This thread remains
+                                        // independent even if the UI is stuck in a driver.
+                                        let _ = notes.send("tray exit");
+                                        activate(window, true);
+                                        for _ in 0..120 {
+                                            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                                                PM_REMOVE, PeekMessageW, WM_QUIT,
+                                            };
+                                            if PeekMessageW(
+                                                &mut msg,
+                                                std::ptr::null_mut(),
+                                                WM_QUIT,
+                                                WM_QUIT,
+                                                PM_REMOVE,
+                                            ) != 0
+                                            {
+                                                return;
+                                            }
+                                            std::thread::sleep(std::time::Duration::from_millis(
+                                                50,
+                                            ));
+                                        }
+                                        // Only the current process, only on explicit Exit.
+                                        use windows_sys::Win32::System::Threading::{
+                                            GetCurrentProcess, TerminateProcess,
+                                        };
+                                        TerminateProcess(GetCurrentProcess(), 1);
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         })?;
     Ok(Tray(rx.recv_timeout(std::time::Duration::from_secs(4))??))
 }
-fn build_icon(window: isize) -> Result<TrayIcon> {
-    let menu = Menu::new();
-    let open = MenuItem::new("Open RustyPanel", true, None);
-    let quit = MenuItem::new("Exit", true, None);
-    menu.append(&open)?;
-    menu.append(&quit)?;
-    let quit_id = quit.id().clone();
-    let open_id = open.id().clone();
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        if e.id == open_id || e.id == quit_id {
-            if e.id == quit_id {
-                // Explicit Exit only. Normal shutdown allows 1.5s for the
-                // writers. If the UI never handles WM_CLOSE, still honor Exit.
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(6));
-                    if EXIT.load(Ordering::Acquire) {
-                        std::process::exit(0)
-                    }
-                });
-            }
-            activate(window, e.id == quit_id);
+const OPEN: i32 = 1;
+const QUIT: i32 = 2;
+fn popup(owner: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // TPM_RETURNCMD returns the chosen ID directly, without WM_COMMAND
+    // routing through the application's window or a menu subclass.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return 0;
         }
-    }));
-    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-        if matches!(
-            e,
-            TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } | TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            }
-        ) {
-            activate(window, false);
-        }
-    }));
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            OPEN as usize,
+            windows_sys::w!("Open RustyPanel"),
+        );
+        AppendMenuW(menu, MF_STRING, QUIT as usize, windows_sys::w!("Exit"));
+        SetForegroundWindow(owner);
+        let choice = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            x,
+            y,
+            0,
+            owner,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(owner, WM_NULL, 0, 0);
+        choice
+    }
+}
+fn build_icon() -> Result<TrayIcon> {
     let im = image::load_from_memory(super::ICON)?.into_rgba8();
     Ok(TrayIconBuilder::new()
         .with_icon(tray_icon::Icon::from_rgba(im.into_raw(), 256, 256)?)
         .with_tooltip("RustyPanel")
         .with_menu_on_left_click(false)
-        .with_menu(Box::new(menu))
         .build()?)
 }
 
