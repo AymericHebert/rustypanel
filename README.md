@@ -1,4 +1,4 @@
-# RustyPanel 0.4.0
+# RustyPanel 0.4.1
 
 <img src="assets/layers.svg" alt="Layers" width="88">
 
@@ -23,7 +23,7 @@ Open **Displays → Edit wallpaper** on the destination card. If the card is emp
 
 ## Workspace
 
-Use Displays for wallpaper, rotation, fit, size, power and sensor controls. Pause playback in the sidebar to hold the current animation frame. Recent wallpapers are saved in the portable settings.
+Use Displays for wallpaper, rotation, fit, size and power. Open **Edit wallpaper → Stats** for sensor controls. Pause playback in the sidebar to hold the current animation frame. Recent wallpapers are saved in the portable settings.
 
 Library can prompt for the destination on each click or apply directly to a selected display. Right-click a tile for the full menu. LCD models supports adding a compatible model by USB IDs, importing and exporting JSON, duplicating profiles and testing a screen with color bars. Save the profile and choose Manage → Show test pattern. Choose Stop test pattern to return to its wallpaper. Exact USB profiles take priority over the built-in LOVINGCOOL wildcard.
 

@@ -13,7 +13,6 @@ pub enum Action {
     Pick(usize),
     Edit(usize),
     Rotate(usize),
-    Stats(usize),
     Page(usize),
     Target,
     Layout(usize),
@@ -419,27 +418,22 @@ impl View {
                     Action::Layout(i),
                 );
                 let b = a + 109;
-                button(rect(tx, b, 78, 35), "Choose…", false, Action::Pick(i));
+                let right = tx + tw;
+                button(rect(tx, b, 96, 35), "Choose…", false, Action::Pick(i));
                 button(
-                    rect(tx + 84, b, 120, 35),
+                    rect(tx + 104, b, tw - 271, 35),
                     "Edit wallpaper",
                     true,
                     Action::Edit(i),
                 );
                 button(
-                    rect(tx + 210, b, 66, 35),
+                    rect(right - 159, b, 78, 35),
                     "Rotate ▾",
                     false,
                     Action::Rotate(i),
                 );
                 button(
-                    rect(tx + 282, b, 55, 35),
-                    "Stats ▾",
-                    d.stats,
-                    Action::Stats(i),
-                );
-                button(
-                    rect(tx + 343, b, tw - 343, 35),
+                    rect(right - 73, b, 73, 35),
                     if d.enabled { "Turn off" } else { "Turn on" },
                     false,
                     Action::Power(i),

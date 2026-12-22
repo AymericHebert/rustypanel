@@ -190,7 +190,7 @@ unsafe fn window(hidden: bool) -> Result<HWND> {
         if hidden {
             OWNER
         } else {
-            w!("RustyPanel 0.4.0")
+            w!("RustyPanel 0.4.1")
         },
         if hidden {
             WS_POPUP
@@ -682,30 +682,6 @@ impl App {
                     p.profile.rotation = angles[choice - 1];
                     self.apply(i)?
                 }
-            }
-            Action::Stats(i) => {
-                let p = &mut self.config.panels[i];
-                match popup(
-                    h,
-                    &[
-                        ("Show CPU / GPU stats", p.stats, false),
-                        item(""),
-                        ("Top", p.top, false),
-                        ("Bottom", !p.top, false),
-                        item(""),
-                        ("Small", p.size == 60, false),
-                        ("Medium", p.size == 80, false),
-                        ("Large", p.size == 100, false),
-                        ("Extra large", p.size == 130, false),
-                    ],
-                ) {
-                    1 => p.stats = !p.stats,
-                    3 => p.top = true,
-                    4 => p.top = false,
-                    n @ 6..=9 => p.size = [60, 80, 100, 130][n - 6],
-                    _ => return Ok(()),
-                }
-                self.apply(i)?
             }
             Action::Folder => {
                 std::process::Command::new("explorer.exe")
