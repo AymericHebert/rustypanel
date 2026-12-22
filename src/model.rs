@@ -64,6 +64,8 @@ impl Profile {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display {
+    pub crops: std::collections::BTreeMap<PathBuf, Crop>,
+    pub style: Style,
     pub profile: Profile,
     pub file: Option<PathBuf>,
     pub enabled: bool,
@@ -85,6 +87,8 @@ impl From<Profile> for Display {
     fn from(profile: Profile) -> Self {
         Self {
             profile,
+            crops: Default::default(),
+            style: Style::default(),
             file: None,
             enabled: true,
             stats: false,
@@ -170,5 +174,213 @@ mod tests {
         p.validate().unwrap();
         p.height = 0;
         assert!(p.validate().is_err());
+    }
+}
+
+// The center is measured in millionths of the original source. Zoom is
+// relative to the largest source rectangle matching the mounted display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub zoom: u32,
+}
+impl Default for Crop {
+    fn default() -> Self {
+        Self {
+            x: 500_000,
+            y: 500_000,
+            zoom: 100,
+        }
+    }
+}
+impl Crop {
+    pub fn rect(self, source: (u32, u32), target: (u32, u32)) -> (u32, u32, u32, u32) {
+        let (w, h) = source;
+        let (a, b) = target;
+        let ratio = (w as f64 / a as f64).min(h as f64 / b as f64) * 100.
+            / self.zoom.clamp(100, 300) as f64;
+        let axis = |n: u32, t: u32, c: u32| {
+            let span = (t as f64 * ratio).round().clamp(1., n as f64) as u32;
+            let left = (c as f64 * n as f64 / 1e6 - span as f64 / 2.)
+                .round()
+                .clamp(0., (n - span) as f64) as u32;
+            (left, span)
+        };
+        let (x, cw) = axis(w, a, self.x);
+        let (y, ch) = axis(h, b, self.y);
+        (x, y, cw, ch)
+    }
+    pub fn constrain(&mut self, source: (u32, u32), target: (u32, u32)) {
+        self.zoom = self.zoom.clamp(100, 300);
+        let (_, _, w, h) = self.rect(source, target);
+        let bound = |v: u32, n: u32, len: u32| {
+            let pad = (500_000u64 * len as u64 / n as u64) as u32;
+            v.clamp(pad, 1_000_000 - pad)
+        };
+        self.x = bound(self.x, source.0, w);
+        self.y = bound(self.y, source.1, h);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metric {
+    pub enabled: bool,
+    pub temperature: bool,
+    pub usage: bool,
+    pub bar: bool,
+}
+impl Default for Metric {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            temperature: true,
+            usage: true,
+            bar: true,
+        }
+    }
+}
+impl Metric {
+    pub fn visible(self) -> bool {
+        self.enabled && (self.temperature || self.usage || self.bar)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Style {
+    pub cpu: Metric,
+    pub gpu: Metric,
+    pub accent: u32,
+    pub opacity: u8,
+}
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            cpu: Metric::default(),
+            gpu: Metric::default(),
+            accent: 0xbe78ff,
+            opacity: 73,
+        }
+    }
+}
+impl Display {
+    pub fn crop(&self) -> Option<Crop> {
+        if self.pattern {
+            return None;
+        }
+        self.crops.get(self.file.as_ref()?).copied()
+    }
+    pub fn set_crop(&mut self, crop: Option<Crop>) {
+        if let Some(p) = &self.file {
+            if let Some(v) = crop {
+                self.crops.insert(p.clone(), v);
+            } else {
+                self.crops.remove(p);
+            }
+        }
+    }
+    pub fn has_stats(&self) -> bool {
+        self.stats && (self.style.cpu.visible() || self.style.gpu.visible())
+    }
+}
+
+pub fn thermal_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(bytes.len() >= 512, "Short Thermalright packet");
+    let n = u32::from_le_bytes(bytes[2..6].try_into()?) as usize;
+    ensure!(n > 0 && n <= bytes.len(), "Invalid Thermalright length");
+    let mut jpeg = Vec::with_capacity(n);
+    for chunk in bytes.chunks_exact(512) {
+        let len = u16::from_le_bytes([chunk[6], chunk[7]]) as usize;
+        ensure!(
+            len <= 496 && jpeg.len() + len <= n,
+            "Invalid Thermalright chunk"
+        );
+        jpeg.extend_from_slice(&chunk[16..16 + len]);
+        if jpeg.len() == n {
+            return Ok(jpeg);
+        }
+    }
+    anyhow::bail!("Incomplete Thermalright frame")
+}
+// The firmware reports the visible dimensions and the rotation needed to
+// write an upright picture to its framebuffer. Manual overrides are relative
+// to that mounting in the preview, but absolute on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub size: (u32, u32),
+    pub auto: Option<u16>,
+}
+impl Mount {
+    pub fn relative(self, rotation: Option<u16>) -> u16 {
+        let auto = self.auto.unwrap_or(0);
+        (rotation.unwrap_or(auto) + 360 - auto) % 360
+    }
+    pub fn canvas(self, rotation: Option<u16>) -> (u32, u32) {
+        crate::media::canvas(self.size.0, self.size.1, 0, self.relative(rotation))
+    }
+    pub fn source_delta(self, rotation: Option<u16>, dx: f64, dy: f64) -> (f64, f64) {
+        match self.relative(rotation) {
+            90 => (dy, -dx),
+            180 => (-dx, -dy),
+            270 => (-dy, dx),
+            _ => (dx, dy),
+        }
+    }
+}
+impl Display {
+    pub fn offline_mount(&self) -> Mount {
+        let size = if self.profile.pid.is_none() {
+            (480, 480)
+        } else {
+            (self.profile.width, self.profile.height)
+        };
+        Mount { size, auto: None }
+    }
+    pub fn offline_size(&self) -> (u32, u32) {
+        self.offline_mount().canvas(self.profile.rotation)
+    }
+}
+
+#[test]
+fn resolution_independent_framing_and_thermal_packets() {
+    let mut crop = Crop {
+        x: 0,
+        y: 1_000_000,
+        zoom: 200,
+    };
+    crop.constrain((1600, 400), (480, 480));
+    assert_eq!(crop.rect((1600, 400), (480, 480)), (0, 200, 200, 200));
+    assert_eq!(crop.rect((800, 200), (240, 240)), (0, 100, 100, 100));
+    assert_eq!(
+        Crop::default().rect((1200, 600), (1920, 480)),
+        (0, 150, 1200, 300)
+    );
+    for len in [1, 495, 496, 497, 1984, 300000] {
+        let data = (0..len).map(|v| v as u8).collect::<Vec<_>>();
+        assert_eq!(
+            thermal_jpeg(&packet(&data, &Protocol::Thermalright, false)).unwrap(),
+            data
+        );
+    }
+}
+
+#[test]
+fn rotation_uses_the_reported_mount_for_framing_and_panning() {
+    let mount = Mount {
+        size: (800, 480),
+        auto: Some(270),
+    };
+    assert_eq!(mount.canvas(None), (800, 480));
+    for (angle, relative, size, movement) in [
+        (270, 0, (800, 480), (1., 2.)),
+        (0, 90, (480, 800), (2., -1.)),
+        (90, 180, (800, 480), (-1., -2.)),
+        (180, 270, (480, 800), (-2., 1.)),
+    ] {
+        assert_eq!(mount.relative(Some(angle)), relative);
+        assert_eq!(mount.canvas(Some(angle)), size);
+        assert_eq!(mount.source_delta(Some(angle), 1., 2.), movement);
+        assert_eq!(size, crate::media::canvas(800, 480, 270, angle));
     }
 }

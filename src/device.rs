@@ -406,3 +406,213 @@ fn switch_gif_and_png_on_txw818() {
         assert!(frame.get_pixel(240, 240).0[(i % 4).min(2)] > 220);
     }
 }
+#[test]
+#[ignore = "manual cache replay CPU measurement"]
+fn playback_cost() {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    fn cpu_time() -> f64 {
+        let mut ft = [FILETIME::default(); 4];
+        unsafe {
+            assert_ne!(
+                GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut ft[0],
+                    &mut ft[1],
+                    &mut ft[2],
+                    &mut ft[3]
+                ),
+                0
+            );
+        }
+        ft[2..]
+            .iter()
+            .map(|x| (((x.dwHighDateTime as u64) << 32) + x.dwLowDateTime as u64) as f64 / 1e7)
+            .sum()
+    }
+    let mut dev = Device {
+        link: Link::Capture(vec![]),
+        angle: 270,
+        size: (480, 480),
+        limit: 81920,
+        modern: true,
+    };
+    let mut d = Display::from(Profile::builtins().remove(0));
+    d.file = Some(
+        std::env::var_os("BENCH_GIF")
+            .expect("Set BENCH_GIF to a GIF file path")
+            .into(),
+    );
+    let (tx, _rx) = std::sync::mpsc::channel();
+    for stats in [false, true] {
+        d.stats = stats;
+        let mut n = 0;
+        let mut start = None;
+        crate::play::stream(&mut dev, &d, &tx, &mut |wait| {
+            if !wait.is_zero() {
+                n += 1;
+                if n == 11 {
+                    start = Some((Instant::now(), cpu_time()));
+                }
+                if n == 111 {
+                    return true;
+                }
+                sleep(wait);
+            }
+            false
+        })
+        .unwrap();
+        let (time, base) = start.unwrap();
+        let secs = time.elapsed().as_secs_f64();
+        eprintln!(
+            "stats={stats}, wall={secs:.3}, fps={:.2}, CPU (% of one core)={:.3}",
+            100. / secs,
+            (cpu_time() - base) * 100. / secs
+        );
+    }
+}
+
+#[cfg(test)]
+fn capture_cropped(path: &std::path::Path, n: usize) {
+    use crate::{model::Crop, preview::Preview};
+    let mut d = Display::from(Profile::builtins().remove(0));
+    d.file = Some(path.to_owned());
+    let mut dev = Device {
+        link: Link::Capture(vec![]),
+        angle: 270,
+        size: (480, 480),
+        limit: 81920,
+        modern: true,
+    };
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut preview = Preview::new(
+        path.to_owned(),
+        Mount {
+            size: dev.size,
+            auto: Some(dev.angle),
+        },
+    );
+    for left in [false, true] {
+        d.set_crop(left.then_some(Crop {
+            x: 0,
+            y: 500000,
+            zoom: 100,
+        }));
+        // Deliberately queue stale requests before asking for the last frame.
+        preview.request(0, &d, !left);
+        preview.request(n - 1, &d, false);
+        let end = Instant::now() + Duration::from_secs(15);
+        let f = loop {
+            assert!(Instant::now() < end, "preview timed out");
+            if let Some(r) = preview.poll() {
+                break r.unwrap();
+            }
+            sleep(Duration::from_millis(10));
+        };
+        assert_eq!(f.timeline.len(), n);
+        assert_eq!(
+            f.screen.get_pixel(240, 240)[2] > 180,
+            left,
+            "preview red channel"
+        );
+        let mut sent = 0;
+        crate::play::stream(&mut dev, &d, &tx, &mut |wait| {
+            if !wait.is_zero() {
+                sent += 1
+            }
+            sent >= n
+        })
+        .unwrap();
+        let Link::Capture(ref mut frames) = dev.link else {
+            panic!()
+        };
+        if left && n > 1 {
+            assert!(
+                f.screen.get_pixel(240, 240)[1] > 70,
+                "preview should show the final frame"
+            );
+        }
+        for (i, buf) in frames.drain(..).enumerate() {
+            let image = image::load_from_memory(&buf[4..buf.len() - 2])
+                .unwrap()
+                .rotate90()
+                .into_rgb8();
+            assert_eq!(image.dimensions(), (480, 480));
+            if left && n > 1 {
+                let green = image.get_pixel(240, 240)[1];
+                if i == 0 {
+                    assert!(green < 25, "seek changed playback start")
+                }
+                if i == n - 1 {
+                    assert!(green > 70, "last frame did not retain the crop")
+                }
+            }
+            assert_eq!(
+                image.get_pixel(240, 240)[0] > 180,
+                left,
+                "playback red channel"
+            );
+        }
+    }
+}
+
+#[test]
+fn preview_and_prepared_crop_agree_after_270_rotation() {
+    use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    let temp = tempfile::tempdir().unwrap();
+    let gif = temp.path().join("edge.gif");
+    let png = temp.path().join("edge.png");
+    let mut enc = GifEncoder::new(std::fs::File::create(&gif).unwrap());
+    for j in 0..3 {
+        let img = RgbaImage::from_fn(400, 100, |x, _| {
+            if x < 95 {
+                Rgba([255, j * 50, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            }
+        });
+        if j == 0 {
+            img.save(&png).unwrap();
+        }
+        enc.encode_frame(Frame::from_parts(
+            img,
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        ))
+        .unwrap();
+    }
+    drop(enc);
+    capture_cropped(&png, 1);
+    capture_cropped(&gif, 3);
+}
+
+#[test]
+#[ignore = "requires FFmpeg beside the test executable or on PATH"]
+fn ffmpeg_preview_seek_and_crop() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("edge.mkv");
+    let exe = std::env::current_exe()
+        .unwrap()
+        .with_file_name("ffmpeg.exe");
+    let status = std::process::Command::new(if exe.exists() { exe } else { "ffmpeg".into() })
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=400x100:r=20:d=0.5",
+            "-vf",
+            "drawbox=x=0:y=0:w=95:h=100:c=red:t=fill,drawbox=x=0:y=0:w=95:h=100:c=yellow:t=fill:enable='gte(n,5)'",
+            "-c:v",
+            "ffv1",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    capture_cropped(&path, 10);
+}

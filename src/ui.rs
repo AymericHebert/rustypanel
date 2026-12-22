@@ -11,11 +11,9 @@ use windows_sys::Win32::{
 #[derive(Clone)]
 pub enum Action {
     Pick(usize),
-    Rotate(usize),
-    Stats(usize),
+    Edit(usize),
     Page(usize),
     Target,
-    Layout(usize),
     NewModel,
     ImportModel,
     Model(usize),
@@ -352,17 +350,22 @@ impl View {
                 let split = (w / 2).min(w - 421);
                 let tx = x + split;
                 let tw = w - split - 14;
-                let dims = status[i]
-                    .split("    ")
-                    .next()
-                    .and_then(|s| s.split_once(" × "))
-                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                let dims = screen_size(&status[i]);
                 let pic = d.file.as_ref().and_then(|p| self.thumbs.get(p));
+                let target = dims.unwrap_or_else(|| d.offline_size());
+                let cropped = pic.zip(d.crop()).map(|(img, c)| {
+                    let (x, y, w, h) = c.rect(img.dimensions(), target);
+                    image::imageops::crop_imm(img, x, y, w, h).to_image()
+                });
                 g.photo(
                     rect(x + 18, t + 17, split - 40, card - 34),
-                    pic,
-                    dims.or(Some((d.profile.width, d.profile.height))),
-                    Some((d.contain, d.scale)),
+                    cropped.as_ref().or(pic),
+                    Some(target),
+                    Some(if cropped.is_some() {
+                        (false, 100)
+                    } else {
+                        (d.contain, d.scale)
+                    }),
                 );
                 let a = t + (card - 146) / 2;
                 g.text(rect(tx, a, tw - 110, 28), &d.profile.name, 20, WHITE, false);
@@ -380,7 +383,7 @@ impl View {
                 );
                 g.text(rect(tx, a + 57, tw, 20), "Now showing", 13, DIM, false);
                 g.text(
-                    rect(tx, a + 76, tw - 150, 23),
+                    rect(tx, a + 76, tw, 23),
                     &d.file
                         .as_ref()
                         .and_then(|p| p.file_name())
@@ -398,43 +401,17 @@ impl View {
                         Action::Reconnect(i),
                     );
                 }
-                button(
-                    rect(tx + tw - 145, a + 68, 141, 30),
-                    &format!(
-                        "{} · {}% ▾",
-                        if d.contain { "Contain" } else { "Fill" },
-                        d.scale
-                    ),
-                    false,
-                    Action::Layout(i),
-                );
                 let b = a + 109;
-                button(rect(tx, b, 116, 35), "Choose file…", true, Action::Pick(i));
+                let right = tx + tw;
+                button(rect(tx, b, 116, 35), "Choose file…", false, Action::Pick(i));
                 button(
-                    rect(tx + 125, b, 87, 35),
-                    "Rotate ▾",
-                    false,
-                    Action::Rotate(i),
+                    rect(tx + 124, b, tw - 228, 35),
+                    "Edit wallpaper",
+                    true,
+                    Action::Edit(i),
                 );
-                if d.profile.protocol == crate::model::Protocol::LovingCool {
-                    button(
-                        rect(tx + 221, b, 82, 35),
-                        "Stats ▾",
-                        d.stats,
-                        Action::Stats(i),
-                    );
-                }
                 button(
-                    rect(
-                        tx + if d.profile.protocol == crate::model::Protocol::LovingCool {
-                            312
-                        } else {
-                            221
-                        },
-                        b,
-                        86,
-                        35,
-                    ),
+                    rect(right - 96, b, 96, 35),
                     if d.enabled { "Turn off" } else { "Turn on" },
                     false,
                     Action::Power(i),
@@ -632,4 +609,13 @@ impl View {
         DeleteObject(bmp);
         DeleteDC(dc);
     }
+}
+
+mod editor;
+pub use editor::{EditAction, Editor};
+
+pub fn screen_size(status: &str) -> Option<(u32, u32)> {
+    let (w, h) = status.split("    ").next()?.split_once(" × ")?;
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    ((64..=4096).contains(&w) && (64..=4096).contains(&h)).then_some((w, h))
 }
