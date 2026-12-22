@@ -303,18 +303,42 @@ pub fn thermal_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
     }
     anyhow::bail!("Incomplete Thermalright frame")
 }
+// The firmware reports the visible dimensions and the rotation needed to
+// write an upright picture to its framebuffer. Manual overrides are relative
+// to that mounting in the preview, but absolute on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub size: (u32, u32),
+    pub auto: Option<u16>,
+}
+impl Mount {
+    pub fn relative(self, rotation: Option<u16>) -> u16 {
+        let auto = self.auto.unwrap_or(0);
+        (rotation.unwrap_or(auto) + 360 - auto) % 360
+    }
+    pub fn canvas(self, rotation: Option<u16>) -> (u32, u32) {
+        crate::media::canvas(self.size.0, self.size.1, 0, self.relative(rotation))
+    }
+    pub fn source_delta(self, rotation: Option<u16>, dx: f64, dy: f64) -> (f64, f64) {
+        match self.relative(rotation) {
+            90 => (dy, -dx),
+            180 => (-dx, -dy),
+            270 => (-dy, dx),
+            _ => (dx, dy),
+        }
+    }
+}
 impl Display {
-    pub fn offline_size(&self) -> (u32, u32) {
-        if self.profile.pid.is_none() {
+    pub fn offline_mount(&self) -> Mount {
+        let size = if self.profile.pid.is_none() {
             (480, 480)
         } else {
-            crate::media::canvas(
-                self.profile.width,
-                self.profile.height,
-                0,
-                self.profile.rotation.unwrap_or(0),
-            )
-        }
+            (self.profile.width, self.profile.height)
+        };
+        Mount { size, auto: None }
+    }
+    pub fn offline_size(&self) -> (u32, u32) {
+        self.offline_mount().canvas(self.profile.rotation)
     }
 }
 
@@ -338,5 +362,25 @@ fn resolution_independent_framing_and_thermal_packets() {
             thermal_jpeg(&packet(&data, &Protocol::Thermalright, false)).unwrap(),
             data
         );
+    }
+}
+
+#[test]
+fn rotation_uses_the_reported_mount_for_framing_and_panning() {
+    let mount = Mount {
+        size: (800, 480),
+        auto: Some(270),
+    };
+    assert_eq!(mount.canvas(None), (800, 480));
+    for (angle, relative, size, movement) in [
+        (270, 0, (800, 480), (1., 2.)),
+        (0, 90, (480, 800), (2., -1.)),
+        (90, 180, (800, 480), (-1., -2.)),
+        (180, 270, (480, 800), (-2., 1.)),
+    ] {
+        assert_eq!(mount.relative(Some(angle)), relative);
+        assert_eq!(mount.canvas(Some(angle)), size);
+        assert_eq!(mount.source_delta(Some(angle), 1., 2.), movement);
+        assert_eq!(size, crate::media::canvas(800, 480, 270, angle));
     }
 }

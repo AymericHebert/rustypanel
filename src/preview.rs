@@ -3,7 +3,7 @@
 use crate::{
     imaging,
     media::{self, Timeline},
-    model::Display,
+    model::{Display, Mount},
     sensors::Sample,
 };
 use anyhow::{Context, Result};
@@ -51,12 +51,13 @@ fn bgra(im: DynamicImage) -> RgbaImage {
 }
 fn render(
     im: &DynamicImage,
-    target: (u32, u32),
+    target: Mount,
     display: &Display,
     timeline: Arc<Timeline>,
 ) -> Result<Frame> {
     let source = (im.width(), im.height());
-    let (w, h) = target;
+    let (w, h) = target.canvas(display.profile.rotation);
+    let rotation = target.relative(display.profile.rotation);
     let canvas = media::compose(im, display, w, h);
     let sample = Sample {
         cpu: Some(32.),
@@ -67,7 +68,7 @@ fn render(
     let stats = display
         .has_stats()
         .then_some((&sample, display.size, display.top, display.style));
-    let jpeg = imaging::render_stats(&canvas, w, h, 0, usize::MAX, &mut 94, stats)?;
+    let jpeg = imaging::render_stats(&canvas, w, h, rotation, usize::MAX, &mut 94, stats)?;
     let screen = bgra(image::load_from_memory(&jpeg)?.thumbnail(580, 480));
     Ok(Frame {
         source,
@@ -77,7 +78,7 @@ fn render(
     })
 }
 impl Preview {
-    pub fn new(path: PathBuf, target: (u32, u32)) -> Self {
+    pub fn new(path: PathBuf, target: Mount) -> Self {
         let (tx, requests) = mpsc::channel::<Request>();
         let (frames, rx) = mpsc::sync_channel(1);
         let generation = Arc::new(AtomicU64::new(0));

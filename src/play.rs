@@ -4,18 +4,29 @@ use font8x8::UnicodeFonts;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 pub static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub struct Worker {
+    pub(crate) mount: Arc<Mutex<Option<Mount>>>,
     pub tx: Sender<Option<Display>>,
     pub states: Receiver<String>,
     pub thread: thread::JoinHandle<()>,
 }
+impl Worker {
+    pub fn mount(&self) -> Option<Mount> {
+        *self.mount.lock().unwrap()
+    }
+}
 pub fn start(mut d: Display) -> Worker {
+    let mount = Arc::new(Mutex::new(None));
+    let detected = mount.clone();
     let (tx, rx) = channel();
     let (state, states) = channel();
     let thread = thread::spawn(move || {
@@ -27,7 +38,12 @@ pub fn start(mut d: Display) -> Worker {
                 let _ = state.send("Connecting…".into());
                 let result = (|| -> Result<()> {
                     if dev.is_none() {
-                        dev = Some(Device::open(&d, &mut recovery)?)
+                        let device = Device::open(&d, &mut recovery)?;
+                        *detected.lock().unwrap() = Some(Mount {
+                            size: device.size,
+                            auto: Some(device.angle),
+                        });
+                        dev = Some(device);
                     }
                     let mut next = |duration| {
                         pending = change(&rx, duration);
@@ -55,6 +71,7 @@ pub fn start(mut d: Display) -> Worker {
                         || d.profile.protocol != new.profile.protocol
                     {
                         drop(dev.take());
+                        *detected.lock().unwrap() = None;
                         if d.profile.vid != new.profile.vid || d.profile.pid != new.profile.pid {
                             recovery.clean();
                             recovery = crate::recovery::Recovery::new(&new.profile);
@@ -79,7 +96,12 @@ pub fn start(mut d: Display) -> Worker {
             }
         }
     });
-    Worker { tx, states, thread }
+    Worker {
+        mount,
+        tx,
+        states,
+        thread,
+    }
 }
 
 pub(crate) fn stream(
@@ -91,7 +113,11 @@ pub(crate) fn stream(
     let kind = &d.profile.protocol;
     let lc = *kind == Protocol::LovingCool;
     let rot = d.profile.rotation.unwrap_or(dev.angle);
-    let (w, h) = media::canvas(dev.size.0, dev.size.1, dev.angle, rot);
+    let (w, h) = Mount {
+        size: dev.size,
+        auto: Some(dev.angle),
+    }
+    .canvas(d.profile.rotation);
     let canvas_size = (w, h);
     let small = w.max(h) < 1024;
     let floor = d.min_frame.unwrap_or(if lc && small { 100 } else { 0 });

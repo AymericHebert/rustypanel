@@ -487,7 +487,13 @@ fn capture_cropped(path: &std::path::Path, n: usize) {
         modern: true,
     };
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut preview = Preview::new(path.to_owned(), dev.size);
+    let mut preview = Preview::new(
+        path.to_owned(),
+        Mount {
+            size: dev.size,
+            auto: Some(dev.angle),
+        },
+    );
     for left in [false, true] {
         d.set_crop(left.then_some(Crop {
             x: 0,

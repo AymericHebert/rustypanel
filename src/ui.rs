@@ -12,10 +12,8 @@ use windows_sys::Win32::{
 pub enum Action {
     Pick(usize),
     Edit(usize),
-    Rotate(usize),
     Page(usize),
     Target,
-    Layout(usize),
     NewModel,
     ImportModel,
     Model(usize),
@@ -385,7 +383,7 @@ impl View {
                 );
                 g.text(rect(tx, a + 57, tw, 20), "Now showing", 13, DIM, false);
                 g.text(
-                    rect(tx, a + 76, tw - 150, 23),
+                    rect(tx, a + 76, tw, 23),
                     &d.file
                         .as_ref()
                         .and_then(|p| p.file_name())
@@ -403,37 +401,17 @@ impl View {
                         Action::Reconnect(i),
                     );
                 }
-                button(
-                    rect(tx + tw - 145, a + 68, 141, 30),
-                    &if let Some(c) = d.crop() {
-                        format!("Crop · {}% ▾", c.zoom)
-                    } else {
-                        format!(
-                            "{} · {}% ▾",
-                            if d.contain { "Contain" } else { "Fill" },
-                            d.scale
-                        )
-                    },
-                    false,
-                    Action::Layout(i),
-                );
                 let b = a + 109;
                 let right = tx + tw;
-                button(rect(tx, b, 96, 35), "Choose…", false, Action::Pick(i));
+                button(rect(tx, b, 116, 35), "Choose file…", false, Action::Pick(i));
                 button(
-                    rect(tx + 104, b, tw - 271, 35),
+                    rect(tx + 124, b, tw - 228, 35),
                     "Edit wallpaper",
                     true,
                     Action::Edit(i),
                 );
                 button(
-                    rect(right - 159, b, 78, 35),
-                    "Rotate ▾",
-                    false,
-                    Action::Rotate(i),
-                );
-                button(
-                    rect(right - 73, b, 73, 35),
+                    rect(right - 96, b, 96, 35),
                     if d.enabled { "Turn off" } else { "Turn on" },
                     false,
                     Action::Power(i),

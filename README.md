@@ -1,60 +1,66 @@
-# RustyPanel 0.4.1
+# RustyPanel 0.4.2
 
-<img src="assets/layers.svg" alt="Layers" width="88">
+RustyPanel is a portable Windows 10 and 11 x64 app for LOVINGCOOL and Thermalright LCDs. Frame a picture, GIF or video for each display, add CPU and GPU readings, and keep playback running from the system tray.
 
-A Windows 10/11 x64 Rust port of LcdWall. This test build adds a native wallpaper editor with per-display framing and customizable sensor overlays. The window uses Win32 and GDI. LCD frames use the Windows GDI+ bicubic scaler and JPEG encoder. There is no DirectX or OpenGL window renderer.
+[Windows builds](https://github.com/AymericHebert/rustypanel/actions/workflows/windows.yml?query=branch%3Amain) · [Display setup](#display-setup) · [Build from source](#build-from-source)
 
-## Run
+![RustyPanel display cards showing the same wallpaper framed for a square and a wide screen](docs/screenshots/displays.png)
 
-1. Exit earlier versions, LcdWall and any vendor screen software using the same USB interface. Leave fan and pump configuration alone.
-2. Extract to a writable folder. To test with your RustyPanel 0.3.0 setup, copy RustyPanel.ini, Wallpapers, any custom profile JSON files and your optional ffmpeg.exe into this new folder. To reuse LcdWall selections, copy LcdWall.ini and its Wallpapers folder alongside rustypanel.exe before first launch. Keep the original folder as a backup. RustyPanel reads LcdWall.ini if RustyPanel.ini is absent and saves its own INI. Old RustyPanel 0.1 JSON settings are separate.
-3. Run rustypanel.exe. Choose a file or drop an image on a card. Add files copies media into Wallpapers. Click a thumbnail to show it on one or both screens. Removing a wallpaper requests recycling the local library file.
-4. Close the window to release the previews and keep playback running. Click the tray icon or launch the executable again to reopen. Right-click for status, Start with Windows and Exit. Startup is opt-in. Disable it before moving the folder.
+## Get started
+
+1. Open **Windows builds** above, choose the latest successful run on `main`, and download **RustyPanel-Windows-x64** under **Artifacts**. GitHub requires sign-in for artifact downloads.
+2. Exit any previous copy from the tray. Close other LCD software using the same USB interface. Leave fan and pump controls alone.
+3. Extract the archive into a writable folder and run `rustypanel.exe`. To upgrade an existing portable installation, replace just the executable. Keep `RustyPanel.ini`, `Wallpapers`, profile JSON files and any existing `ffmpeg.exe`.
+4. Choose a file on a display card or drop it onto the card. Select **Edit wallpaper** to make adjustments. **Apply** saves the draft. **Cancel** or **Esc** discards it. The LCD continues playing the current wallpaper while you edit.
+
+By default, closing the window leaves playback running. Click the tray icon to reopen RustyPanel or right-click it to exit. You can change this behavior in **Settings**.
 
 ## Edit wallpaper
 
-Open **Displays → Edit wallpaper** on the destination card. If the card is empty, select a file. The left view shows the mounted screen upright. The preview uses the device's reported geometry when available. The offline built-in LOVINGCOOL preview assumes 480 × 480. Other offline displays use the profile dimensions. Check the resolution in the header before framing.
+![Crop tab with a 480 × 480 TXW818 preview, source overview, zoom and comparison controls](docs/screenshots/crop.png)
 
-- **Crop** lets you drag the large picture or move the rectangle on the small overview. Scroll or use the slider to zoom from 100% to 300%. Center keeps the zoom. Show grid and Hold to compare affect the preview only. Reset crop returns to the display's existing Fill or Contain and scale settings. Selecting a layout on the display card clears that wallpaper's custom crop.
-- **Change** or drop a file in the editor to choose a different source. Finish the current draft before switching if you want to keep its framing. An external file is copied to the library on Apply. The original is preserved.
-- Use play, pause, step, loop and the timeline to inspect animations. Seeking changes only the preview. The same framing applies to all playback frames. Video uses the first 90 seconds and requires FFmpeg. Long GIFs can take time to seek backward.
-- **Stats** uses example readings for positioning. Set CPU and GPU visibility, temperature, usage, bars, accent (including a custom color), opacity, size and edge. Live values come from the regular sensor worker on the LCD. Unavailable values show dashes.
-- **Apply** saves the crop for the current wallpaper and display, and the overlay for the display. It sends one update to playback. **Cancel** or **Esc** discards the draft. Closing to the tray drops the preview too. The LCD keeps playing its existing selection during editing.
+| Tab | Controls | Saved for |
+| --- | --- | --- |
+| **Crop** | Drag the preview or move the rectangle in the overview. Scroll to zoom. Use the grid or hold to compare with the original framing. | Each wallpaper on each display |
+| **Layout** | Select Fill or Contain, set the wallpaper size from 25% to 100%, and choose automatic rotation or a fixed angle. | The selected display |
+| **Stats** | Show CPU and GPU temperatures, usage and bars independently. Choose the color, opacity, size and top or bottom edge. | The selected display |
 
-## Workspace
+**Changing fit or size clears the current wallpaper’s custom crop when you apply.** Rotation keeps the crop. Reset crop returns to the display’s fit and size settings. The source file stays intact.
 
-Use Displays for wallpaper, rotation, fit, size and power. Open **Edit wallpaper → Stats** for sensor controls. Pause playback in the sidebar to hold the current animation frame. Recent wallpapers are saved in the portable settings.
+| Layout | Stats |
+| --- | --- |
+| ![Layout tab showing Fill, size presets and automatic rotation](docs/screenshots/layout.png) | ![Stats tab showing sensor choices, accent color and bar position](docs/screenshots/stats.png) |
 
-Library can prompt for the destination on each click or apply directly to a selected display. Right-click a tile for the full menu. LCD models supports adding a compatible model by USB IDs, importing and exporting JSON, duplicating profiles and testing a screen with color bars. Save the profile and choose Manage → Show test pattern. Choose Stop test pattern to return to its wallpaper. Exact USB profiles take priority over the built-in LOVINGCOOL wildcard.
+Pause, step or seek to inspect an animation. The crop applies across the clip. Seeking only affects the preview. The editor uses sample readings, and the LCD shows live values or dashes for unavailable sensors.
 
-Settings includes System, Light and Dark appearance, close to tray and startup. Existing installations retain their playback settings and default to the dark theme. The LCD stats overlay reuses its rendered graphics while the displayed values stay the same.
+## Display setup
 
-## Playback
+- **LOVINGCOOL** uses USB serial and the dimensions and angle reported by the device. Leave rotation on **Automatic** for a standard TXW818 mounting. The 480 × 480 panel defaults to full resolution at up to 10 fps. While offline, the built-in preview assumes 480 × 480 and a 0° mounting angle until a device is detected.
+- **Thermalright Trofeo Vision** uses WinUSB with USB ID `0416:5408`. Check the crop for its wide display independently.
+- **Other models** can use **LCD models → Add model** or **Import JSON** with an existing supported protocol. Exact USB profiles take priority over the LOVINGCOOL wildcard. Use **Manage → Show test pattern** to verify the screen.
 
-LOVINGCOOL uses USB serial VID 33C3, the device-reported dimensions and automatic rotation. Small panels including the 480 × 480 TXW818 get full-size frames with a 100 ms animation minimum. Large LOVINGCOOL screens default to half-size animations. Thermalright Trofeo Vision uses WinUSB 0416:5408. Keep automatic rotation unless the mounting requires an override. Unedited wallpapers keep the existing Fill, Contain and scale settings. The prepared-frame cache includes the crop only for manually framed wallpapers.
+<details>
+<summary>Media, sensors and troubleshooting</summary>
 
-GIF and Thermalright ZT animations are prepared before playback. Up to 1,800 packets are cached per selection under %LOCALAPPDATA%\\RustyPanel\\frames. Exit before clearing that folder. Video needs ffmpeg.exe beside the app or on PATH and uses the first 90 seconds at 20 fps. HEIC and AVIF also require a compatible FFmpeg. No automatic software installation or vendor task changes.
+- **Library** copies imported files into `Wallpapers`. Right-click a thumbnail to pick a destination, open its folder or remove the library copy.
+- **Media** supports still images, animated GIFs and Thermalright ZT themes. Video, HEIC and AVIF need a compatible [FFmpeg](https://ffmpeg.org/download.html) executable beside the app or on PATH. Video playback uses the first 90 seconds at up to 20 fps, subject to the panel limit. Up to 1,800 prepared frames per selection are cached under `%LOCALAPPDATA%\RustyPanel\frames`. Exit before clearing the cache.
+- **Sensors** can use Argus Monitor or LibreHardwareMonitor. Enable AI access and kernel sensors in Argus for CPU package temperature. RustyPanel checks `stats.argus_path`, running Argus processes and standard install folders. For LibreHardwareMonitor, enable the local web server on port 8085.
+- **Reconnect** retries the LOVINGCOOL serial connection. If opening the port or the handshake fails, Windows may ask for permission to restart the matching device. RustyPanel also retries disconnected displays every five seconds.
+- **Portable settings** live beside the executable. RustyPanel reads `LcdWall.ini` when `RustyPanel.ini` is absent. The built-in profiles accept `lovingcool.json` and `thermalright.json` overrides with exact decimal USB IDs. The INI supports `lovingcool.port`, `lovingcool.min_frame_ms`, `lovingcool.anim_scale` and per-display `interval_ms`. Exit before editing these files.
 
-The LOVINGCOOL card shows the COM port and the underlying error when a connection fails. Reconnect closes and reopens the connection. If opening or the handshake fails, Reconnect requests a restart of the matching LCD device through Windows. Windows may prompt for administrator approval. After an interrupted session RustyPanel first tries to reopen the port, then attempts one device restart using its existing permissions if the previous device instance matches. It retries the connection every five seconds.
+</details>
 
-The stats bar follows LcdWall's CPU and GPU layout. CPU temperature comes from Argus or LibreHardwareMonitor. RustyPanel checks stats.argus_path in the portable INI, the running Argus process and the standard installation folders. In Argus enable AI access and kernel sensors for package temperature. RustyPanel also checks LibreHardwareMonitor's local web server on port 8085 for a missing temperature. Missing readings display as dashes.
+## Build from source
 
-## Compatible models
+Install stable Rust with the MSVC toolchain and the Windows SDK. From the repository root, run
 
-The two slots accept overrides named lovingcool.json and thermalright.json next to the executable. Use the corresponding protocol and exact decimal USB IDs for hardware known to implement it. For example, this is the built-in Thermalright unit.
-
-```json
-{"name":"Trofeo Vision","protocol":"Thermalright","vid":1046,"pid":21512,"width":1920,"height":462,"rotation":null}
+```powershell
+cargo test --locked
+cargo build --release --locked
 ```
 
-For LovingCool use protocol "LovingCool" and the dimensions from the device reply. The original INI keys lovingcool.port, lovingcool.min_frame_ms, lovingcool.anim_scale and the per-display interval_ms can also be set while the app is closed. A new wire protocol requires a driver in src/device.rs and framing in src/model.rs.
+The executable is in `target\release\rustypanel.exe`. With FFmpeg on PATH, run `cargo test --release --locked ffmpeg_preview -- --ignored` to check video seeking and cropping. The tests simulate LCD transfers. USB reconnects, physical orientation and live sensors still need hardware checks.
 
-## Build and test
+## Credits and license
 
-Use stable Rust on Windows with the MSVC toolchain and Windows SDK. Run `cargo test --locked` and `cargo build --release --locked`. Native tests cover GDI+ encoding, switching GIF and PNG files using a simulated LCD transport, and window recreation. To run the optional video test with FFmpeg on PATH, use `cargo test --locked ffmpeg_preview -- --ignored`. For the replay measurement, set BENCH_GIF to an absolute path to a 10 fps GIF and run `cargo test --release --locked playback_cost -- --ignored --nocapture`. Physical USB and game compatibility need hardware testing.
-
-## Credits
-
-Rust port based on the supplied GPLv3 LcdWall C# source. Thermalright protocol research credited by LcdWall to [thermalright-trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux). Optional [FFmpeg](https://ffmpeg.org/) is distributed separately. RustyPanel is independent of the hardware vendors.
-
-[GNU GPL version 3](LICENSE)
+RustyPanel is a native Win32 Rust port of LcdWall, distributed under the [GNU GPL v3](LICENSE). Thermalright protocol research is credited by LcdWall to [thermalright-trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux). RustyPanel is independent of the hardware vendors.

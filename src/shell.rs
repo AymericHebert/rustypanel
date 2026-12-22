@@ -190,7 +190,7 @@ unsafe fn window(hidden: bool) -> Result<HWND> {
         if hidden {
             OWNER
         } else {
-            w!("RustyPanel 0.4.1")
+            w!("RustyPanel 0.4.2")
         },
         if hidden {
             WS_POPUP
@@ -496,7 +496,9 @@ impl App {
                     };
                     draft.file = Some(path);
                 }
-                let target = screen_size(&self.status[i]).unwrap_or_else(|| draft.offline_size());
+                let target = self.workers[i]
+                    .mount()
+                    .unwrap_or_else(|| draft.offline_mount());
                 self.editor = Some(Editor::new(i, draft, target, external));
                 SetTimer(self.owner, 2, 25, None);
             }
@@ -551,30 +553,6 @@ impl App {
             Action::Startup => {
                 startup(true)?;
                 self.view.startup = startup(false)?;
-            }
-            Action::Layout(i) => {
-                let d = &mut self.config.panels[i];
-                let sizes = [25, 35, 50, 65, 75, 85, 100];
-                let labels: Vec<_> = sizes.iter().map(|n| format!("{n}%")).collect();
-                let mut items = vec![
-                    ("Fill", d.crop().is_none() && !d.contain, false),
-                    ("Contain", d.crop().is_none() && d.contain, false),
-                    item(""),
-                ];
-                items.extend(
-                    labels
-                        .iter()
-                        .zip(sizes)
-                        .map(|(s, v)| (s.as_str(), v == d.scale, false)),
-                );
-                match popup(h, &items) {
-                    1 => d.contain = false,
-                    2 => d.contain = true,
-                    n if n >= 4 => d.scale = sizes[n - 4],
-                    _ => return Ok(()),
-                };
-                d.set_crop(None);
-                self.apply(i)?;
             }
             Action::NewModel => {
                 let mut draft = Profile::builtins().remove(0);
@@ -667,21 +645,6 @@ impl App {
                 let p = &mut self.config.panels[i];
                 p.enabled = !p.enabled;
                 self.apply(i)?
-            }
-            Action::Rotate(i) => {
-                let p = &mut self.config.panels[i];
-                let angles = [None, Some(0), Some(90), Some(180), Some(270)];
-                let opts = ["Automatic", "0°", "90°", "180°", "270°"];
-                let menu: Vec<_> = opts
-                    .iter()
-                    .zip(angles)
-                    .map(|(s, a)| (*s, p.profile.rotation == a, false))
-                    .collect();
-                let choice = popup(h, &menu);
-                if choice > 0 {
-                    p.profile.rotation = angles[choice - 1];
-                    self.apply(i)?
-                }
             }
             Action::Folder => {
                 std::process::Command::new("explorer.exe")
@@ -893,7 +856,7 @@ impl App {
                     }
                 }
                 if let Some(editor) = &mut self.editor
-                    && let Some(size) = screen_size(&self.status[editor.panel])
+                    && let Some(size) = self.workers[editor.panel].mount()
                 {
                     dirty |= editor.retarget(size);
                 }
@@ -1076,6 +1039,7 @@ fn draft_cancel_and_apply_transaction() {
     let (tx, rx) = mpsc::channel();
     let (send, updates) = mpsc::channel();
     let worker = play::Worker {
+        mount: Default::default(),
         tx: send,
         states: mpsc::channel().1,
         thread: thread::spawn(|| {}),

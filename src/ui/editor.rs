@@ -1,7 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::{BG, BUTTON, CARD, Canvas, DIM, WHITE, color, rect};
 use crate::{
-    model::{Crop, Display, Style},
+    model::{Crop, Display, Mount, Style},
     preview::{Frame, Preview},
 };
 use std::{
@@ -22,9 +22,17 @@ const COLORS: [u32; 7] = [
     0xbe78ff, 0x6d9cff, 0x45d7ea, 0x51d7a3, 0xffbc64, 0xff7b91, 0xf2f3f6,
 ];
 #[derive(Clone, Copy, PartialEq)]
-enum Hit {
+enum Tab {
     Crop,
+    Layout,
     Stats,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Tab(Tab),
+    Fit(bool),
+    Scale(u32),
+    Rotation(Option<u16>),
     Change,
     Cancel,
     Apply,
@@ -63,11 +71,11 @@ pub struct Editor {
     pub draft: Display,
     pub external: bool,
     pub saving: bool,
-    target: (u32, u32),
+    target: Mount,
     preview: Preview,
     frame: Option<Frame>,
     error: Option<String>,
-    stats: bool,
+    tab: Tab,
     grid: bool,
     compare: bool,
     playing: bool,
@@ -94,7 +102,7 @@ fn clock(ms: u64) -> String {
     format!("{:02}:{:02}", ms / 60000, ms / 1000 % 60)
 }
 impl Editor {
-    pub fn new(panel: usize, mut draft: Display, target: (u32, u32), external: bool) -> Self {
+    pub fn new(panel: usize, mut draft: Display, target: Mount, external: bool) -> Self {
         draft.pattern = false;
         let mut preview = Preview::new(draft.file.clone().unwrap(), target);
         preview.request(0, &draft, false);
@@ -107,7 +115,7 @@ impl Editor {
             preview,
             frame: None,
             error: None,
-            stats: false,
+            tab: Tab::Crop,
             grid: false,
             compare: false,
             playing: false,
@@ -119,7 +127,7 @@ impl Editor {
             drag: None,
         }
     }
-    pub fn retarget(&mut self, target: (u32, u32)) -> bool {
+    pub fn retarget(&mut self, target: Mount) -> bool {
         if self.target == target || self.saving {
             return false;
         }
@@ -194,7 +202,7 @@ impl Editor {
     }
     fn update_crop(&mut self, mut crop: Crop) {
         if let Some(f) = &self.frame {
-            crop.constrain(f.source, self.target);
+            crop.constrain(f.source, self.target.canvas(self.draft.profile.rotation));
             self.draft.set_crop(Some(crop));
             self.request();
         }
@@ -249,14 +257,22 @@ impl Editor {
             Hit::Pan | Hit::Map => {
                 let Some(f) = &self.frame else { return };
                 let (sw, sh) = f.source;
-                let (_, _, cw, ch) = c.rect(f.source, self.target);
+                let (_, _, cw, ch) =
+                    c.rect(f.source, self.target.canvas(self.draft.profile.rotation));
+                let delta = ((x - x0) as f64 / w as f64, (y - y0) as f64 / hgt as f64);
+                let (dx, dy) = if h == Hit::Pan {
+                    self.target
+                        .source_delta(self.draft.profile.rotation, delta.0, delta.1)
+                } else {
+                    delta
+                };
                 let (sx, sy) = if h == Hit::Pan {
                     (-(cw as f64) / sw as f64, -(ch as f64) / sh as f64)
                 } else {
                     (1., 1.)
                 };
-                c.x = (c.x as f64 + 1e6 * sx * (x - x0) as f64 / w as f64).clamp(0., 1e6) as u32;
-                c.y = (c.y as f64 + 1e6 * sy * (y - y0) as f64 / hgt as f64).clamp(0., 1e6) as u32;
+                c.x = (c.x as f64 + 1e6 * sx * dx).clamp(0., 1e6) as u32;
+                c.y = (c.y as f64 + 1e6 * sy * dy).clamp(0., 1e6) as u32;
                 self.update_crop(c);
                 return;
             }
@@ -298,8 +314,21 @@ impl Editor {
             Hit::Cancel => return EditAction::Cancel,
             Hit::Apply if self.error.is_none() && self.frame.is_some() => return EditAction::Apply,
             Hit::Change => return EditAction::Change,
-            Hit::Crop => self.stats = false,
-            Hit::Stats => self.stats = true,
+            Hit::Tab(tab) => self.tab = tab,
+            Hit::Fit(contain) => {
+                d.contain = contain;
+                d.set_crop(None);
+                self.request();
+            }
+            Hit::Scale(scale) => {
+                d.scale = scale;
+                d.set_crop(None);
+                self.request();
+            }
+            Hit::Rotation(rotation) => {
+                d.profile.rotation = rotation;
+                self.request();
+            }
             Hit::Grid => self.grid = !self.grid,
             Hit::Minus => self.zoom(-5),
             Hit::Plus => self.zoom(5),
@@ -434,6 +463,86 @@ impl Controls<'_> {
             12,
         );
         self.hits.push((r, h));
+    }
+    unsafe fn layout(&mut self, d: &Display, mount: Mount) {
+        let g = self.g;
+        let custom = d.crop().is_some();
+        g.text(rect(616, 146, 306, 26), "Wallpaper fit", 16, WHITE, false);
+        for (x, label, contain) in [(616, "Fill", false), (774, "Contain", true)] {
+            self.button(
+                rect(x, 184, 148, 36),
+                label,
+                Hit::Fit(contain),
+                !custom && d.contain == contain,
+            );
+        }
+        let note = if custom {
+            "Changing fit or size clears this custom crop."
+        } else if d.contain {
+            "Keep the whole picture inside the screen."
+        } else {
+            "Fill the screen and trim any overflow."
+        };
+        g.text(rect(616, 226, 306, 25), note, 13, DIM, false);
+        g.fill(rect(616, 266, 306, 1), LINE, 0);
+        g.text(rect(616, 282, 220, 26), "Wallpaper size", 16, WHITE, false);
+        let size = if custom {
+            "Custom".into()
+        } else {
+            format!("{}%", d.scale)
+        };
+        g.text(rect(842, 282, 80, 26), &size, 14, ACCENT, true);
+        for (i, value) in [25, 35, 50, 65, 75, 85, 100].into_iter().enumerate() {
+            let i = i as i32;
+            let r = if i < 4 {
+                rect(616 + i * 79, 322, 69, 35)
+            } else {
+                rect(616 + (i - 4) * 105, 365, 96, 35)
+            };
+            self.button(
+                r,
+                &format!("{value}%"),
+                Hit::Scale(value),
+                !custom && d.scale == value,
+            );
+        }
+        g.fill(rect(616, 426, 306, 1), LINE, 0);
+        g.text(
+            rect(616, 444, 306, 26),
+            "Display rotation",
+            16,
+            WHITE,
+            false,
+        );
+        let auto = mount
+            .auto
+            .map_or_else(|| "Automatic".to_owned(), |a| format!("Automatic · {a}°"));
+        self.button(
+            rect(616, 485, 306, 36),
+            &auto,
+            Hit::Rotation(None),
+            d.profile.rotation.is_none(),
+        );
+        for (i, angle) in [0, 90, 180, 270].into_iter().enumerate() {
+            self.button(
+                rect(616 + i as i32 * 79, 530, 69, 36),
+                &format!("{angle}°"),
+                Hit::Rotation(Some(angle)),
+                d.profile.rotation == Some(angle),
+            );
+        }
+        let info = if mount.auto.is_some() {
+            "Automatic uses the angle reported by the LCD."
+        } else {
+            "Offline preview assumes a 0° mounting angle."
+        };
+        g.text(rect(616, 578, 306, 28), info, 13, DIM, false);
+        self.button(
+            rect(616, 622, 306, 36),
+            "Adjust crop",
+            Hit::Tab(Tab::Crop),
+            false,
+        );
     }
     unsafe fn stats(&mut self, d: &Display) {
         let g = self.g;
@@ -689,7 +798,7 @@ impl Editor {
         g.fill(dims, BUTTON, 10);
         g.text(
             dims,
-            &format!("{} × {}", self.target.0, self.target.1),
+            &format!("{} × {}", self.target.size.0, self.target.size.1),
             13,
             WHITE,
             true,
@@ -709,12 +818,12 @@ impl Editor {
             g: &g,
             hits: &mut self.hits,
         };
-        let r = fit(rect(26, 102, 540, 480), self.target);
+        let r = fit(rect(26, 102, 540, 480), self.target.size);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         if let Some(f) = &self.frame {
             g.photo(r, Some(&f.screen), None, None);
             ui.hits.push((r, Hit::Pan));
-            if self.grid && !self.compare && !self.stats {
+            if self.grid && !self.compare && self.tab == Tab::Crop {
                 for i in [1, 2] {
                     g.fill(rect(r.left + i * w / 3, r.top, 1, h), WHITE, 0);
                     g.fill(rect(r.left, r.top + i * h / 3, w, 1), WHITE, 0);
@@ -793,14 +902,29 @@ impl Editor {
             g.fill(rect(12, 280, 568, 74), CARD, 10);
             g.text(rect(20, 280, 552, 74), err, 14, 0xff9d95, true);
         }
-        for (x, s, k, on) in [
-            (616, "Crop", Hit::Crop, !self.stats),
-            (775, "Stats", Hit::Stats, self.stats),
+        for (x, s, tab) in [
+            (606, "Crop", Tab::Crop),
+            (715, "Layout", Tab::Layout),
+            (824, "Stats", Tab::Stats),
         ] {
-            let b = rect(x, 72, 147, 56);
+            let b = rect(x, 72, 108, 56);
+            let on = self.tab == tab;
             let c = if on { ACCENT } else { DIM };
-            let l = x + 44;
-            if k == Hit::Crop {
+            let l = x + 21;
+            if tab == Tab::Layout {
+                stroke(
+                    &g,
+                    c,
+                    &[
+                        (l - 8, 93),
+                        (l + 8, 93),
+                        (l + 8, 107),
+                        (l - 8, 107),
+                        (l - 8, 93),
+                    ],
+                );
+                stroke(&g, c, &[(l - 2, 93), (l - 2, 107)]);
+            } else if tab == Tab::Crop {
                 stroke(&g, c, &[(l - 5, 91), (l - 5, 105), (l + 9, 105)]);
                 stroke(&g, c, &[(l - 9, 95), (l + 5, 95), (l + 5, 109)]);
             } else {
@@ -817,26 +941,30 @@ impl Editor {
                     ],
                 );
             }
-            g.text(rect(x + 24, 72, 123, 56), s, 16, c, true);
+            g.text(rect(x + 26, 72, 79, 56), s, 16, c, true);
             if on {
-                g.fill(rect(x, 125, 147, 3), ACCENT, 3);
+                g.fill(rect(x, 125, 108, 3), ACCENT, 3);
             }
-            ui.hits.push((b, k));
+            ui.hits.push((b, Hit::Tab(tab)));
         }
-        if self.stats {
+        if self.tab == Tab::Layout {
+            ui.layout(&self.draft, self.target)
+        } else if self.tab == Tab::Stats {
             ui.stats(&self.draft)
         } else {
             ui.crop(
                 &self.draft,
                 self.frame.as_ref(),
-                self.target,
+                self.target.canvas(self.draft.profile.rotation),
                 self.grid,
                 self.compare,
             )
         }
         let hint = if self.saving {
             "Importing wallpaper…"
-        } else if self.stats {
+        } else if self.tab == Tab::Layout {
+            "Fit, size and rotation are saved for this display"
+        } else if self.tab == Tab::Stats {
             "Sample readings · Live sensors are used on the LCD"
         } else if self.compare {
             "Original framing"
@@ -903,4 +1031,33 @@ impl Editor {
         DeleteObject(bmp);
         DeleteDC(dc);
     }
+}
+
+#[test]
+fn layout_actions_only_modify_the_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("scene.png");
+    image::RgbImage::new(120, 80).save(&file).unwrap();
+    let mut original = Display::from(crate::model::Profile::builtins().remove(0));
+    original.file = Some(file);
+    original.set_crop(Some(Crop::default()));
+    let mut editor = Editor::new(0, original.clone(), original.offline_mount(), false);
+    editor.bounds = rect(0, 0, W, H);
+    let mut select = |action| {
+        editor.hits = vec![(rect(0, 0, 10, 10), action)];
+        unsafe {
+            editor.click(std::ptr::null_mut(), 5, 5);
+        }
+        editor.draft.clone()
+    };
+    let rotated = select(Hit::Rotation(Some(90)));
+    assert_eq!(rotated.profile.rotation, Some(90));
+    assert_eq!(rotated.crop(), original.crop());
+    let contained = select(Hit::Fit(true));
+    assert!(contained.contain && contained.crop().is_none());
+    let smaller = select(Hit::Scale(65));
+    assert!(smaller.contain && smaller.scale == 65);
+    assert!(!select(Hit::Fit(false)).contain);
+    assert_eq!(select(Hit::Rotation(None)).profile.rotation, None);
+    assert!(original.crop().is_some() && !original.contain && original.scale == 100);
 }
