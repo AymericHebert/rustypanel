@@ -91,6 +91,11 @@ enum Event {
     Close,
     Paint,
     Tick,
+    Preview,
+    Down(i32, i32),
+    Motion(i32, i32),
+    Lost,
+    Escape,
     Wheel(i32),
     Click(i32, i32, bool),
     Drop(Vec<PathBuf>, i32),
@@ -117,7 +122,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         }
         WM_CLOSE => enqueue(Event::Close),
         WM_ENDSESSION if wp != 0 => enqueue(Event::Exit),
+        WM_TIMER if wp == 2 => enqueue(Event::Preview),
         WM_TIMER => enqueue(Event::Tick),
+        WM_LBUTTONDOWN => enqueue(Event::Down(lp as i16 as i32, (lp >> 16) as i16 as i32)),
+        WM_MOUSEMOVE if wp & 1 != 0 => {
+            enqueue(Event::Motion(lp as i16 as i32, (lp >> 16) as i16 as i32))
+        }
+        WM_CAPTURECHANGED => enqueue(Event::Lost),
+        WM_KEYDOWN if wp == 27 => enqueue(Event::Escape),
         WM_MOUSEWHEEL => enqueue(Event::Wheel((wp >> 16) as i16 as i32)),
         WM_LBUTTONUP | WM_RBUTTONUP => enqueue(Event::Click(
             lp as i16 as i32,
@@ -178,7 +190,7 @@ unsafe fn window(hidden: bool) -> Result<HWND> {
         if hidden {
             OWNER
         } else {
-            w!("RustyPanel 0.3.0")
+            w!("RustyPanel 0.4.0")
         },
         if hidden {
             WS_POPUP
@@ -215,6 +227,8 @@ struct App {
     main: HWND,
     icon: HICON,
     view: View,
+    editor: Option<Editor>,
+    saving: Option<Receiver<Result<PathBuf>>>,
     config: Config,
     workers: Vec<play::Worker>,
     status: Vec<String>,
@@ -414,10 +428,78 @@ impl App {
         }
         Ok(())
     }
+    unsafe fn leave_editor(&mut self) {
+        self.editor = None;
+        self.saving = None;
+        KillTimer(self.owner, 2);
+    }
+    unsafe fn commit_editor(&mut self, path: PathBuf) -> Result<()> {
+        let e = self.editor.as_ref().unwrap();
+        let i = e.panel;
+        let mut next = self.config.clone();
+        let mut display = e.draft.clone();
+        let crop = display.crop();
+        display.set_crop(None);
+        display.file = Some(path.clone());
+        display.set_crop(crop);
+        next.panels[i] = display;
+        next.recent.retain(|p| p != &path);
+        next.recent.insert(0, path);
+        next.recent.truncate(16);
+        next.save()?;
+        self.config = next;
+        self.leave_editor();
+        self.refresh();
+        self.workers[i]
+            .tx
+            .send(Some(self.config.panels[i].clone()))
+            .map_err(|_| anyhow::anyhow!("Display worker stopped"))?;
+        Ok(())
+    }
+    unsafe fn edit_action(&mut self, a: EditAction) -> Result<()> {
+        let editor = self.editor.as_mut().unwrap();
+        match a {
+            EditAction::None => (),
+            EditAction::Cancel => self.leave_editor(),
+            EditAction::Change => {
+                if let Some(path) = pick_wallpaper() {
+                    editor.change(path, &self.config.panels[editor.panel]);
+                }
+            }
+            EditAction::Apply => {
+                let path = editor.draft.file.clone().unwrap();
+                if editor.external {
+                    let dir = self.config.library();
+                    let (tx, rx) = mpsc::channel();
+                    self.saving = Some(rx);
+                    editor.saving = true;
+                    thread::spawn(move || {
+                        let _ = tx.send(import(&dir, &path, None));
+                    });
+                } else {
+                    self.commit_editor(path)?
+                }
+            }
+        }
+        Ok(())
+    }
     unsafe fn action(&mut self, action: Action) -> Result<()> {
         let h = self.main;
         let item = |s| (s, false, false);
         match action {
+            Action::Edit(i) => {
+                let mut draft = self.config.panels[i].clone();
+                let external = draft.file.as_ref().is_none_or(|p| !p.is_file());
+                if external {
+                    let Some(path) = pick_wallpaper() else {
+                        return Ok(());
+                    };
+                    draft.file = Some(path);
+                }
+                let target = screen_size(&self.status[i]).unwrap_or_else(|| draft.offline_size());
+                self.editor = Some(Editor::new(i, draft, target, external));
+                SetTimer(self.owner, 2, 25, None);
+            }
             Action::Page(page) => {
                 self.view.page = page;
                 self.view.scroll = 0;
@@ -475,8 +557,8 @@ impl App {
                 let sizes = [25, 35, 50, 65, 75, 85, 100];
                 let labels: Vec<_> = sizes.iter().map(|n| format!("{n}%")).collect();
                 let mut items = vec![
-                    ("Fill", !d.contain, false),
-                    ("Contain", d.contain, false),
+                    ("Fill", d.crop().is_none() && !d.contain, false),
+                    ("Contain", d.crop().is_none() && d.contain, false),
                     item(""),
                 ];
                 items.extend(
@@ -491,6 +573,7 @@ impl App {
                     n if n >= 4 => d.scale = sizes[n - 4],
                     _ => return Ok(()),
                 };
+                d.set_crop(None);
                 self.apply(i)?;
             }
             Action::NewModel => {
@@ -717,6 +800,9 @@ impl App {
                 }
             }
             Event::Close => {
+                if self.editor.is_some() {
+                    self.leave_editor();
+                }
                 if self
                     .config
                     .values
@@ -736,6 +822,55 @@ impl App {
             Event::RestoreIcon => {
                 self.tray(NIM_ADD);
             }
+            Event::Preview => {
+                if let Some(editor) = &mut self.editor {
+                    if let Some(rx) = &self.saving
+                        && let Ok(result) = rx.try_recv()
+                    {
+                        editor.saving = false;
+                        self.saving = None;
+                        self.commit_editor(result?)?;
+                    } else if !editor.poll() {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+            Event::Escape => {
+                if self.editor.is_some() {
+                    self.leave_editor();
+                } else {
+                    return Ok(());
+                }
+            }
+            Event::Down(x, y) => {
+                if let Some(e) = &mut self.editor
+                    && e.down(x, y)
+                {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.main);
+                } else {
+                    return Ok(());
+                }
+            }
+            Event::Motion(x, y) => {
+                if !self.editor.as_mut().is_some_and(|e| e.moved(x, y)) {
+                    return Ok(());
+                }
+            }
+            Event::Lost => {
+                if !self.editor.as_mut().is_some_and(|e| e.release()) {
+                    return Ok(());
+                }
+            }
+            Event::Click(x, y, context) if self.editor.is_some() => {
+                if context {
+                    return Ok(());
+                }
+                let a = self.editor.as_mut().unwrap().click(self.main, x, y);
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                self.edit_action(a)?;
+            }
             Event::Click(x, y, context) => {
                 if let Some(a) = self.view.hit(x, y) {
                     if !context
@@ -746,6 +881,17 @@ impl App {
                     } else {
                         self.action(a)?
                     }
+                }
+            }
+            Event::Wheel(n) if self.editor.is_some() => {
+                self.editor.as_mut().unwrap().zoom(n.signum() * 5)
+            }
+            Event::Drop(files, _) if self.editor.is_some() => {
+                let e = self.editor.as_mut().unwrap();
+                if !e.saving
+                    && let Some(path) = files.into_iter().find(|p| supported(p))
+                {
+                    e.change(path, &self.config.panels[e.panel])
                 }
             }
             Event::Wheel(n) => self.view.scroll = (self.view.scroll - n).clamp(0, self.view.max),
@@ -770,6 +916,11 @@ impl App {
                         *status = value;
                     }
                 }
+                if let Some(editor) = &mut self.editor
+                    && let Some(size) = screen_size(&self.status[editor.panel])
+                {
+                    dirty |= editor.retarget(size);
+                }
                 if let Some(rx) = &self.thumbs {
                     for (path, img) in rx.try_iter().take(12) {
                         self.view.thumbs.insert(path, img);
@@ -788,7 +939,9 @@ impl App {
                                     .position(|d| (d.profile.vid, d.profile.pid) == id)
                             });
                             if let (Some(i), Some(path)) = (target, r?.into_iter().next()) {
-                                self.assign(i, Some(path))?
+                                if !self.editor.as_ref().is_some_and(|e| e.panel == i) {
+                                    self.assign(i, Some(path))?
+                                }
                             }
                         }
                         Update::Vendors(n) => {
@@ -810,13 +963,28 @@ impl App {
         if !self.main.is_null() && IsIconic(self.main) == 0 {
             let dc = GetDC(self.main);
             if !dc.is_null() {
-                self.view
-                    .paint(self.main, dc, &self.config, &self.status, self.icon);
+                if let Some(e) = &mut self.editor {
+                    e.paint(self.main, dc, self.icon)
+                } else {
+                    self.view
+                        .paint(self.main, dc, &self.config, &self.status, self.icon);
+                }
                 ReleaseDC(self.main, dc);
             }
         }
         Ok(())
     }
+}
+fn pick_wallpaper() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(
+            "Wallpapers",
+            &[
+                "gif", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "ico", "avif", "heic",
+                "zt", "mp4", "mov", "avi", "webm", "wmv", "mkv",
+            ],
+        )
+        .pick_file()
 }
 pub fn run() -> Result<()> {
     unsafe {
@@ -839,6 +1007,8 @@ pub fn run() -> Result<()> {
             main: null_mut(),
             icon,
             view: View::default(),
+            editor: None,
+            saving: None,
             workers: config.panels.iter().cloned().map(play::start).collect(),
             status: vec!["Connecting…".into(); config.panels.len()],
             config,
@@ -865,6 +1035,7 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+        app.leave_editor();
         app.tray(NIM_DELETE);
         KillTimer(owner, 1);
         DestroyWindow(owner);
@@ -893,6 +1064,8 @@ fn close_and_reopen() {
             main: null_mut(),
             icon,
             view: View::default(),
+            editor: None,
+            saving: None,
             workers: vec![],
             config,
             status: vec!["480 × 480    270°".into(), "Disconnected".into()],
@@ -909,6 +1082,70 @@ fn close_and_reopen() {
             eprintln!("Close window");
             app.handle(Event::Close).unwrap();
             assert!(IsWindow(h) == 0 && IsWindow(owner) != 0);
+        }
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn draft_cancel_and_apply_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::read(dir.path().into()).unwrap();
+    let path = config.library().join("sample.png");
+    image::RgbImage::new(200, 50).save(&path).unwrap();
+    config.panels[0].file = Some(path);
+    config.save().unwrap();
+    let ini = dir.path().join("RustyPanel.ini");
+    let before = std::fs::read(&ini).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (send, updates) = mpsc::channel();
+    let worker = play::Worker {
+        tx: send,
+        states: mpsc::channel().1,
+        thread: thread::spawn(|| {}),
+    };
+    unsafe {
+        let icon = register().unwrap();
+        let owner = window(true).unwrap();
+        let mut app = App {
+            owner,
+            main: null_mut(),
+            icon,
+            view: View::default(),
+            editor: None,
+            saving: None,
+            config,
+            workers: vec![worker],
+            status: vec!["480 × 480    270°".into()],
+            thumbs: None,
+            tx,
+            rx,
+            exit: false,
+        };
+        for apply in [false, true] {
+            app.action(Action::Edit(0)).unwrap();
+            let d = &mut app.editor.as_mut().unwrap().draft;
+            d.set_crop(Some(crate::model::Crop {
+                x: 150000,
+                y: 500000,
+                zoom: 125,
+            }));
+            d.stats = true;
+            d.style.gpu.bar = false;
+            assert!(updates.try_recv().is_err());
+            assert_eq!(std::fs::read(&ini).unwrap(), before);
+            if !apply {
+                app.edit_action(EditAction::Cancel).unwrap();
+                assert!(app.config.panels[0].crop().is_none());
+                assert_eq!(std::fs::read(&ini).unwrap(), before);
+            } else {
+                app.edit_action(EditAction::Apply).unwrap();
+                let applied = updates.try_recv().unwrap().unwrap();
+                assert_eq!(applied.crop().unwrap().zoom, 125);
+                assert!(applied.stats && !applied.style.gpu.bar);
+                assert_eq!(applied, Config::read(dir.path().into()).unwrap().panels[0]);
+            }
+            assert!(app.editor.is_none() && updates.try_recv().is_err());
         }
         DestroyWindow(owner);
     }

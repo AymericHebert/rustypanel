@@ -33,3 +33,6 @@ mod sensors;
 mod profile_editor;
 #[cfg(windows)]
 mod recovery;
+
+#[cfg(windows)]
+mod preview;

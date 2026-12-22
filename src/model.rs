@@ -64,6 +64,8 @@ impl Profile {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display {
+    pub crops: std::collections::BTreeMap<PathBuf, Crop>,
+    pub style: Style,
     pub profile: Profile,
     pub file: Option<PathBuf>,
     pub enabled: bool,
@@ -85,6 +87,8 @@ impl From<Profile> for Display {
     fn from(profile: Profile) -> Self {
         Self {
             profile,
+            crops: Default::default(),
+            style: Style::default(),
             file: None,
             enabled: true,
             stats: false,
@@ -170,5 +174,169 @@ mod tests {
         p.validate().unwrap();
         p.height = 0;
         assert!(p.validate().is_err());
+    }
+}
+
+// The center is measured in millionths of the original source. Zoom is
+// relative to the largest source rectangle matching the mounted display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub zoom: u32,
+}
+impl Default for Crop {
+    fn default() -> Self {
+        Self {
+            x: 500_000,
+            y: 500_000,
+            zoom: 100,
+        }
+    }
+}
+impl Crop {
+    pub fn rect(self, source: (u32, u32), target: (u32, u32)) -> (u32, u32, u32, u32) {
+        let (w, h) = source;
+        let (a, b) = target;
+        let ratio = (w as f64 / a as f64).min(h as f64 / b as f64) * 100.
+            / self.zoom.clamp(100, 300) as f64;
+        let axis = |n: u32, t: u32, c: u32| {
+            let span = (t as f64 * ratio).round().clamp(1., n as f64) as u32;
+            let left = (c as f64 * n as f64 / 1e6 - span as f64 / 2.)
+                .round()
+                .clamp(0., (n - span) as f64) as u32;
+            (left, span)
+        };
+        let (x, cw) = axis(w, a, self.x);
+        let (y, ch) = axis(h, b, self.y);
+        (x, y, cw, ch)
+    }
+    pub fn constrain(&mut self, source: (u32, u32), target: (u32, u32)) {
+        self.zoom = self.zoom.clamp(100, 300);
+        let (_, _, w, h) = self.rect(source, target);
+        let bound = |v: u32, n: u32, len: u32| {
+            let pad = (500_000u64 * len as u64 / n as u64) as u32;
+            v.clamp(pad, 1_000_000 - pad)
+        };
+        self.x = bound(self.x, source.0, w);
+        self.y = bound(self.y, source.1, h);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metric {
+    pub enabled: bool,
+    pub temperature: bool,
+    pub usage: bool,
+    pub bar: bool,
+}
+impl Default for Metric {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            temperature: true,
+            usage: true,
+            bar: true,
+        }
+    }
+}
+impl Metric {
+    pub fn visible(self) -> bool {
+        self.enabled && (self.temperature || self.usage || self.bar)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Style {
+    pub cpu: Metric,
+    pub gpu: Metric,
+    pub accent: u32,
+    pub opacity: u8,
+}
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            cpu: Metric::default(),
+            gpu: Metric::default(),
+            accent: 0xbe78ff,
+            opacity: 73,
+        }
+    }
+}
+impl Display {
+    pub fn crop(&self) -> Option<Crop> {
+        if self.pattern {
+            return None;
+        }
+        self.crops.get(self.file.as_ref()?).copied()
+    }
+    pub fn set_crop(&mut self, crop: Option<Crop>) {
+        if let Some(p) = &self.file {
+            if let Some(v) = crop {
+                self.crops.insert(p.clone(), v);
+            } else {
+                self.crops.remove(p);
+            }
+        }
+    }
+    pub fn has_stats(&self) -> bool {
+        self.stats && (self.style.cpu.visible() || self.style.gpu.visible())
+    }
+}
+
+pub fn thermal_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(bytes.len() >= 512, "Short Thermalright packet");
+    let n = u32::from_le_bytes(bytes[2..6].try_into()?) as usize;
+    ensure!(n > 0 && n <= bytes.len(), "Invalid Thermalright length");
+    let mut jpeg = Vec::with_capacity(n);
+    for chunk in bytes.chunks_exact(512) {
+        let len = u16::from_le_bytes([chunk[6], chunk[7]]) as usize;
+        ensure!(
+            len <= 496 && jpeg.len() + len <= n,
+            "Invalid Thermalright chunk"
+        );
+        jpeg.extend_from_slice(&chunk[16..16 + len]);
+        if jpeg.len() == n {
+            return Ok(jpeg);
+        }
+    }
+    anyhow::bail!("Incomplete Thermalright frame")
+}
+impl Display {
+    pub fn offline_size(&self) -> (u32, u32) {
+        if self.profile.pid.is_none() {
+            (480, 480)
+        } else {
+            crate::media::canvas(
+                self.profile.width,
+                self.profile.height,
+                0,
+                self.profile.rotation.unwrap_or(0),
+            )
+        }
+    }
+}
+
+#[test]
+fn resolution_independent_framing_and_thermal_packets() {
+    let mut crop = Crop {
+        x: 0,
+        y: 1_000_000,
+        zoom: 200,
+    };
+    crop.constrain((1600, 400), (480, 480));
+    assert_eq!(crop.rect((1600, 400), (480, 480)), (0, 200, 200, 200));
+    assert_eq!(crop.rect((800, 200), (240, 240)), (0, 100, 100, 100));
+    assert_eq!(
+        Crop::default().rect((1200, 600), (1920, 480)),
+        (0, 150, 1200, 300)
+    );
+    for len in [1, 495, 496, 497, 1984, 300000] {
+        let data = (0..len).map(|v| v as u8).collect::<Vec<_>>();
+        assert_eq!(
+            thermal_jpeg(&packet(&data, &Protocol::Thermalright, false)).unwrap(),
+            data
+        );
     }
 }

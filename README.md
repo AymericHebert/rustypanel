@@ -1,15 +1,25 @@
-# RustyPanel 0.3.0
+# RustyPanel 0.4.0
 
 <img src="assets/layers.svg" alt="Layers" width="88">
 
-A Windows 10/11 x64 Rust port of LcdWall. This test build brings back the two display cards, portable wallpaper library and background tray controller. The window uses Win32 and GDI. LCD frames use the Windows GDI+ bicubic scaler and JPEG encoder. There is no DirectX or OpenGL window renderer.
+A Windows 10/11 x64 Rust port of LcdWall. This test build adds a native wallpaper editor with per-display framing and customizable sensor overlays. The window uses Win32 and GDI. LCD frames use the Windows GDI+ bicubic scaler and JPEG encoder. There is no DirectX or OpenGL window renderer.
 
 ## Run
 
 1. Exit earlier versions, LcdWall and any vendor screen software using the same USB interface. Leave fan and pump configuration alone.
-2. Extract to a writable folder. To reuse LcdWall selections, copy LcdWall.ini and its Wallpapers folder alongside rustypanel.exe before first launch. Keep the original folder as a backup. RustyPanel reads LcdWall.ini if RustyPanel.ini is absent and saves its own INI. Old RustyPanel 0.1 JSON settings are separate.
+2. Extract to a writable folder. To test with your RustyPanel 0.3.0 setup, copy RustyPanel.ini, Wallpapers, any custom profile JSON files and your optional ffmpeg.exe into this new folder. To reuse LcdWall selections, copy LcdWall.ini and its Wallpapers folder alongside rustypanel.exe before first launch. Keep the original folder as a backup. RustyPanel reads LcdWall.ini if RustyPanel.ini is absent and saves its own INI. Old RustyPanel 0.1 JSON settings are separate.
 3. Run rustypanel.exe. Choose a file or drop an image on a card. Add files copies media into Wallpapers. Click a thumbnail to show it on one or both screens. Removing a wallpaper requests recycling the local library file.
 4. Close the window to release the previews and keep playback running. Click the tray icon or launch the executable again to reopen. Right-click for status, Start with Windows and Exit. Startup is opt-in. Disable it before moving the folder.
+
+## Edit wallpaper
+
+Open **Displays → Edit wallpaper** on the destination card. If the card is empty, select a file. The left view shows the mounted screen upright. The preview uses the device's reported geometry when available. The offline built-in LOVINGCOOL preview assumes 480 × 480. Other offline displays use the profile dimensions. Check the resolution in the header before framing.
+
+- **Crop** lets you drag the large picture or move the rectangle on the small overview. Scroll or use the slider to zoom from 100% to 300%. Center keeps the zoom. Show grid and Hold to compare affect the preview only. Reset crop returns to the display's existing Fill or Contain and scale settings. Selecting a layout on the display card clears that wallpaper's custom crop.
+- **Change** or drop a file in the editor to choose a different source. Finish the current draft before switching if you want to keep its framing. An external file is copied to the library on Apply. The original is preserved.
+- Use play, pause, step, loop and the timeline to inspect animations. Seeking changes only the preview. The same framing applies to all playback frames. Video uses the first 90 seconds and requires FFmpeg. Long GIFs can take time to seek backward.
+- **Stats** uses example readings for positioning. Set CPU and GPU visibility, temperature, usage, bars, accent (including a custom color), opacity, size and edge. Live values come from the regular sensor worker on the LCD. Unavailable values show dashes.
+- **Apply** saves the crop for the current wallpaper and display, and the overlay for the display. It sends one update to playback. **Cancel** or **Esc** discards the draft. Closing to the tray drops the preview too. The LCD keeps playing its existing selection during editing.
 
 ## Workspace
 
@@ -21,7 +31,7 @@ Settings includes System, Light and Dark appearance, close to tray and startup. 
 
 ## Playback
 
-LOVINGCOOL uses USB serial VID 33C3, the device-reported dimensions and automatic rotation. Small panels including the 480 × 480 TXW818 get full-size frames with a 100 ms animation minimum. Large LOVINGCOOL screens default to half-size animations. Thermalright Trofeo Vision uses WinUSB 0416:5408. Keep automatic rotation unless the mounting requires an override. Images fill the screen with a centered crop as in LcdWall.
+LOVINGCOOL uses USB serial VID 33C3, the device-reported dimensions and automatic rotation. Small panels including the 480 × 480 TXW818 get full-size frames with a 100 ms animation minimum. Large LOVINGCOOL screens default to half-size animations. Thermalright Trofeo Vision uses WinUSB 0416:5408. Keep automatic rotation unless the mounting requires an override. Unedited wallpapers keep the existing Fill, Contain and scale settings. The prepared-frame cache includes the crop only for manually framed wallpapers.
 
 GIF and Thermalright ZT animations are prepared before playback. Up to 1,800 packets are cached per selection under %LOCALAPPDATA%\\RustyPanel\\frames. Exit before clearing that folder. Video needs ffmpeg.exe beside the app or on PATH and uses the first 90 seconds at 20 fps. HEIC and AVIF also require a compatible FFmpeg. No automatic software installation or vendor task changes.
 
@@ -41,7 +51,7 @@ For LovingCool use protocol "LovingCool" and the dimensions from the device repl
 
 ## Build and test
 
-Use stable Rust on Windows with the MSVC toolchain and Windows SDK. Run `cargo test --locked` and `cargo build --release --locked`. Native tests cover GDI+ encoding, switching GIF and PNG files using a simulated LCD transport, and window recreation. Physical USB and game compatibility need hardware testing.
+Use stable Rust on Windows with the MSVC toolchain and Windows SDK. Run `cargo test --locked` and `cargo build --release --locked`. Native tests cover GDI+ encoding, switching GIF and PNG files using a simulated LCD transport, and window recreation. To run the optional video test with FFmpeg on PATH, use `cargo test --locked ffmpeg_preview -- --ignored`. For the replay measurement, set BENCH_GIF to an absolute path to a 10 fps GIF and run `cargo test --release --locked playback_cost -- --ignored --nocapture`. Physical USB and game compatibility need hardware testing.
 
 ## Credits
 

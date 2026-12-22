@@ -92,6 +92,7 @@ pub(crate) fn stream(
     let lc = *kind == Protocol::LovingCool;
     let rot = d.profile.rotation.unwrap_or(dev.angle);
     let (w, h) = media::canvas(dev.size.0, dev.size.1, dev.angle, rot);
+    let canvas_size = (w, h);
     let small = w.max(h) < 1024;
     let floor = d.min_frame.unwrap_or(if lc && small { 100 } else { 0 });
     let percent = d
@@ -111,7 +112,9 @@ pub(crate) fn stream(
         &d.file,
     )
         .hash(&mut key);
-    if d.contain || d.scale != 100 || d.pattern {
+    if let Some(crop) = d.crop() {
+        ("crop-v1", crop).hash(&mut key);
+    } else if d.contain || d.scale != 100 || d.pattern {
         (d.contain, d.scale, d.pattern).hash(&mut key);
     }
     if let Some(path) = &d.file
@@ -140,7 +143,11 @@ pub(crate) fn stream(
                 image::RgbImage::from_fn(w, h, |x, _| image::Rgb(colors[(x * 8 / w) as usize]));
             Box::new(std::iter::once(Ok((im.into(), 0))))
         } else if let Some(p) = &d.file {
-            media::frames_fit(p, w, h, d.contain)?
+            if d.crop().is_some() {
+                media::source(p, 0)?
+            } else {
+                media::frames_fit(p, w, h, d.contain)?
+            }
         } else {
             let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([21, 25, 35]));
             label(&mut img, "RustyPanel", true, 120);
@@ -163,22 +170,8 @@ pub(crate) fn stream(
             };
             let limit = if !lc && anim { 300000 } else { dev.limit };
             let (w, h) = (scale(w), scale(h));
-            let img = if (d.contain || d.scale != 100) && !d.pattern {
-                let (tw, th) = ((w * d.scale / 100).max(1), (h * d.scale / 100).max(1));
-                let filter = image::imageops::FilterType::Lanczos3;
-                let resized = if d.contain {
-                    img.resize(tw, th, filter)
-                } else {
-                    img.resize_to_fill(tw, th, filter)
-                };
-                let mut canvas = image::DynamicImage::new_rgb8(w, h);
-                image::imageops::overlay(
-                    &mut canvas,
-                    &resized,
-                    ((w - resized.width()) / 2) as i64,
-                    ((h - resized.height()) / 2) as i64,
-                );
-                canvas
+            let img = if d.crop().is_some() || ((d.contain || d.scale != 100) && !d.pattern) {
+                media::compose(&img, d, w, h)
             } else {
                 img
             };
@@ -186,7 +179,10 @@ pub(crate) fn stream(
             put(delay, &packet(&jpeg, kind, dev.modern))?;
             count += 1;
             if count % 10 == 0 {
-                let _ = state.send(format!("{w} × {h}    Preparing frame {count}…"));
+                let _ = state.send(format!(
+                    "{} × {}    Preparing frame {count}…",
+                    canvas_size.0, canvas_size.1
+                ));
             }
         }
         Ok(())
@@ -197,13 +193,19 @@ pub(crate) fn stream(
         .port()
         .map(|name| format!("    {name}"))
         .unwrap_or_default();
-    let mut monitor = (d.stats && lc).then(|| crate::sensors::Monitor::start(d.argus_path.clone()));
+    let mut monitor = d
+        .has_stats()
+        .then(|| crate::sensors::Monitor::start(d.argus_path.clone()));
     while !next(Duration::ZERO) {
         let now = Instant::now();
         let delay = frames.read(i)? as u64;
         if let Some(cpu) = &mut monitor {
             let bytes = &frames.buf;
-            let jpeg = if dev.modern {
+            let unpacked;
+            let jpeg = if !lc {
+                unpacked = thermal_jpeg(bytes)?;
+                &unpacked[..]
+            } else if dev.modern {
                 ensure!(bytes.len() > 6, "Invalid header");
                 &bytes[4..bytes.len() - 2]
             } else {
@@ -224,9 +226,9 @@ pub(crate) fn stream(
                 w,
                 h,
                 rot,
-                dev.limit,
+                if !lc && count > 1 { 300000 } else { dev.limit },
                 &mut 90,
-                Some((cpu.sample(), d.size, d.top)),
+                Some((cpu.sample(), d.size, d.top, d.style)),
             )?;
             dev.send(&packet(&out, kind, dev.modern))?
         } else {

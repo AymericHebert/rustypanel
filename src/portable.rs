@@ -82,7 +82,19 @@ impl Config {
             }
             d.scale = get("scale").parse::<u32>().unwrap_or(100).clamp(25, 100);
             d.contain = get("fit") == "contain";
-            d.stats = d.profile.protocol == Protocol::LovingCool && get("stats") == "1";
+            d.stats = get("stats") == "1";
+            d.style = serde_json::from_str(get("stats_style")).unwrap_or_default();
+            d.style.accent &= 0xffffff;
+            d.style.opacity = d.style.opacity.min(100);
+            let crops: BTreeMap<PathBuf, Crop> =
+                serde_json::from_str(get("crops")).unwrap_or_default();
+            d.crops = crops
+                .into_iter()
+                .map(|(path, mut crop)| {
+                    crop.zoom = crop.zoom.clamp(100, 300);
+                    (base.join(path), crop)
+                })
+                .collect();
             d.top = get("stats_position").eq_ignore_ascii_case("top");
             d.size = get("stats_size")
                 .parse::<u32>()
@@ -183,7 +195,14 @@ impl Config {
             );
             set("scale", d.scale.to_string());
             set("fit", if d.contain { "contain" } else { "fill" }.into());
-            if d.profile.protocol == Protocol::LovingCool {
+            let crops: BTreeMap<_, _> = d
+                .crops
+                .iter()
+                .map(|(path, crop)| (path.strip_prefix(&self.base).unwrap_or(path), crop))
+                .collect();
+            set("crops", serde_json::to_string(&crops)?);
+            set("stats_style", serde_json::to_string(&d.style)?);
+            {
                 set("stats", (d.stats as u8).to_string());
                 set(
                     "stats_position",
@@ -395,4 +414,46 @@ fn extra_model_survives_restart_and_removal_of_neighbor() {
     assert_eq!(cfg.panels[2].scale, 43);
     assert!(cfg.panels[2].contain);
     assert!(!cfg.panels[0].contain);
+}
+
+#[test]
+fn migrate_then_keep_crops_and_overlay_by_panel_and_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("Wallpapers/scene.gif");
+    fs::write(root.join("RustyPanel.ini"),"lovingcool.image=Wallpapers/scene.gif\nlovingcool.stats=1\nlovingcool.stats_size=80\nlovingcool.fit=contain\nlovingcool.scale=65\nlovingcool.port=COM7\n").unwrap();
+    let mut config = Config::read(root.into()).unwrap();
+    let first = &mut config.panels[0];
+    assert_eq!(first.style, Style::default());
+    assert_eq!(first.crop(), None);
+    assert!(first.stats && first.contain && first.size == 80 && first.scale == 65);
+    let square = Crop {
+        x: 125000,
+        y: 500000,
+        zoom: 150,
+    };
+    first.set_crop(Some(square));
+    first.style.cpu.usage = false;
+    first.style.gpu.enabled = false;
+    first.style.accent = 0x77ffee;
+    first.style.opacity = 22;
+    first.file = Some(root.join("other.jpg"));
+    assert!(first.crop().is_none());
+    let second = &mut config.panels[1];
+    second.file = Some(path.clone());
+    second.set_crop(Some(Crop::default()));
+    config.save().unwrap();
+    let mut loaded = Config::read(root.into()).unwrap();
+    assert_eq!(config.panels, loaded.panels);
+    let d = &mut loaded.panels[0];
+    d.file = Some(path);
+    assert_eq!(d.crop(), Some(square));
+    assert_eq!(d.port.as_deref(), Some("COM7"));
+    d.set_crop(None);
+    assert!(d.contain && d.scale == 65);
+    loaded.save().unwrap();
+    let loaded = Config::read(root.into()).unwrap();
+    assert_eq!(loaded.panels[0].crop(), None);
+    assert_eq!(loaded.panels[1].crop(), Some(Crop::default()));
+    assert_eq!(loaded.panels[1].style, Style::default());
 }
